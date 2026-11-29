@@ -17,8 +17,13 @@ Preparation:
 - [x] The xenstore grant (#271): `ls -l /dev/xen/xenbus` → `crw-r----- root safecor` (640).
 - [x] The sandbox wrappers (#272): `ls -l /usr/lib/safecor/tmp/sandbox-*` → the two wrappers, 0755, `#!/bin/sh` + `exec /usr/bin/bwrap`, well over 512 bytes.
 - [ ] The channels start on their own, one socat + one vchan server per direct_mount domain, the component `ready` on the bus (the run-19 §3 probe).
+  - No direct mount channels created. The logfile `/var/log/safecor/direct-mount.loca` contains `2026-11-26 20:54:15 The direct_mount domains could not be determined (my_config timeout), the SFTP channels are not started`
+  - In Dom0 no `/var/run/sys-usb-msg.sock` but the other vchans are ok for sys-usb (`sys-usb-input.sock` and `sys-usb-tty.sock`)
+  - In Dom0 the logfile `/var/log/safecor` logs `Discovery iteration failed (xenstore connection issue?): 'xen.lowlevel.xs.xs' object has no attribute 'read_dir' — retrying` continuously
 - [ ] File I/O (the objective): `df /media/usb` / `ls /media/usb` prompt, a file readable at the same path as on sys-usb, a write refused (`Read-only file system`), the watchdog remount works (the run-19 §4 checks).
-- [ ] (New) The cache is consistent at boot: on Dom0, for each domain `<name>`: `xl domid <name>` equals `xenstore-read /local/domain/system/domids/<name>`.
+- [x] (New) The cache is consistent at boot: on Dom0, for each domain `<name>`: `xl domid <name>` equals `xenstore-read /local/domain/system/domids/<name>`.
+
+>>> Tests ended here
 
 ## 2. The OFF path (run 19 §5 — the fix under test)
 

@@ -116,7 +116,7 @@ class XenStore:
         """
 
         txn_id = self.__start_transaction()
-        children = self.__xs.read_dir(txn_id, f"{key_path}")
+        children = self.__xs.ls(txn_id, f"{key_path}")
         self.__end_transaction(txn_id)
 
         if not children:

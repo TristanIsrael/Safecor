@@ -17,6 +17,12 @@ Preparation:
 ## 1. The XenStore bindings open the device (both sides)
 
 - [ ] On Dom0: `ls -l /dev/xen/xenbus` → `crw-r----- root safecor` (640) (the xenstore access node, group `safecor`).
+- [ ] (New) The raw binding API surface matches what the library calls (the run-20 guard): on Dom0,
+      `python3 -c "import xen.lowlevel.xs as x; print([m for m in dir(x.xs()) if not m.startswith('_')])"`
+      → includes `read`, `ls`, `write`, `watch`, `read_watch`, `transaction_start`, `transaction_end` (the binding has **no** `read_dir` — the method whose absence broke run 20).
+- [ ] (New) The `ls`/`read` semantics: on Dom0,
+      `python3 -c "import xen.lowlevel.xs as x; h=x.xs(); t=h.transaction_start(); print('ls ok ->', repr(h.ls(t, '/local/domain'))); print('ls miss ->', repr(h.ls(t, '/nonexistent'))); print('read ->', repr(h.read(t, '/local/domain/0/domid'))); h.transaction_end(t)"`
+      → `ls` returns the list of child names (`str`) or `None` when the node does not exist (no exception); `read` returns `bytes`.
 - [ ] On Dom0, as a `safecor`-group user: `python3 -c "from safecor import XenStore; xs=XenStore(); print(xs.read_path('/local/domain/0/domid'))"` → prints `0`.
 - [ ] On **sys-usb**: same one-liner → `0` (Dom0's domid is readable in the shared tree) — proves the DomU→xenbus path works for a non-root service user.
 - [ ] On **sys-usb**: `python3 -c "from safecor import XenStore; xs=XenStore(); print(xs.read('system','domids/sys-usb'))"` → the sys-usb domid (matches `xl domid sys-usb` on Dom0).

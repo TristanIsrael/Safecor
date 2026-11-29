@@ -56,7 +56,7 @@ class xs:
             value = _tree.get(path)
         return None if value is None else value.encode()
 
-    def read_dir(self, txn: int, path: str):
+    def ls(self, txn: int, path: str):
         """Returns the sorted list of direct child names, or None."""
 
         prefix = path.rstrip("/") + "/"

@@ -4,7 +4,7 @@ The Xen Python bindings (``xen.lowlevel.xs``) are only available where Xen
 is installed (Dom0 / DomUs).  When they are missing, an in-memory stub is
 injected in ``sys.modules`` so the class can be imported, and every test
 patches ``_xenstore.xapi`` with an in-memory fake implementing the small
-API surface used by the class (``xs``, ``read``, ``read_dir``, ``write``,
+API surface used by the class (``xs``, ``read``, ``ls``, ``write``,
 ``transaction_start``/``transaction_end``, ``watch``, ``read_watch``).
 
 Copyright (c) 2024-2026, Tristan Israël
@@ -18,15 +18,23 @@ import threading
 import time
 import types
 import unittest
+from inspect import isclass
 from unittest import mock
 
-# Make ``import xen.lowlevel.xs`` succeed when the real bindings are not
-# installed (dev machines without Xen): the per-test patch of
-# ``_xenstore.xapi`` never uses this stub, it only satisfies the module
-# import.  (Same pattern as MOCK_LIBVIRT for the libvirt helper tests.)
+# True when a usable ``xen.lowlevel.xs`` module is importable: the real Xen
+# bindings (Dom0 / DomUs) or the emulator's in-memory fake.  A pure import
+# stub (installed by the root conftest before this module is imported, or
+# below) exposes ``xs`` as a bare lambda with no API surface and does not
+# count.  The API surface guard test (TestBindingApiSurface) runs only
+# when this is True.
 try:
-    import xen.lowlevel.xs  # noqa: F401
+    import xen.lowlevel.xs as _xs_module  # noqa: F401
 except ImportError:
+    _xs_module = None
+    # Make ``import xen.lowlevel.xs`` succeed when the real bindings are not
+    # installed (dev machines without Xen): the per-test patch of
+    # ``_xenstore.xapi`` never uses this stub, it only satisfies the module
+    # import.  (Same pattern as MOCK_LIBVIRT for the libvirt helper tests.)
     _xen_pkg = types.ModuleType("xen")
     _lowlevel_pkg = types.ModuleType("xen.lowlevel")
     _xs_stub = types.ModuleType("xen.lowlevel.xs")
@@ -36,6 +44,8 @@ except ImportError:
     sys.modules["xen"] = _xen_pkg
     sys.modules["xen.lowlevel"] = _lowlevel_pkg
     sys.modules["xen.lowlevel.xs"] = _xs_stub
+
+BINDINGS_AVAILABLE = _xs_module is not None and isclass(getattr(_xs_module, "xs", None))
 
 import safecor._xenstore as xs_mod  # noqa: E402
 
@@ -60,7 +70,7 @@ class FakeXS:
         val = self.tree.get(path)
         return None if val is None else val.encode()
 
-    def read_dir(self, txn, path):
+    def ls(self, txn, path):
         prefix = path.rstrip("/") + "/"
         children = {
             key[len(prefix) :].split("/", 1)[0]
@@ -281,3 +291,40 @@ class TestMonitor(XenStoreTestCase):
         self.fake.events.append(("/local/domain/system/debug_on", "tok"))
         time.sleep(0.2)
         self.assertEqual(received, [])
+
+
+@unittest.skipUnless(
+    BINDINGS_AVAILABLE,
+    "xen.lowlevel.xs bindings (or the emulator fake) are not available",
+)
+class TestBindingApiSurface(unittest.TestCase):
+    """The importable ``xen.lowlevel.xs`` must expose every method that
+    the ``XenStore`` class calls.
+
+    This guard prevents the in-memory fakes (this test module, the
+    emulator) from drifting away from the real binding's API surface:
+    run 20 failed on hardware because ``read_dir`` only existed on the
+    fakes, while the binding method is ``ls``.  The class (not an
+    instance) is checked: the methods are part of the class's API
+    surface and no XenStore connection is needed.  Skipped on machines
+    with neither the real bindings nor the emulator fake (only the
+    import stub is present there).
+    """
+
+    USED_METHODS = (
+        "read",
+        "ls",
+        "write",
+        "watch",
+        "read_watch",
+        "transaction_start",
+        "transaction_end",
+    )
+
+    def test_binding_exposes_methods_used_by_xenstore(self):
+        missing = [m for m in self.USED_METHODS if not hasattr(xs_mod.xapi.xs, m)]
+        self.assertEqual(
+            missing,
+            [],
+            f"xen.lowlevel.xs is missing methods used by XenStore: {missing}",
+        )
