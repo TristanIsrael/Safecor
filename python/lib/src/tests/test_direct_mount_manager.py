@@ -11,9 +11,11 @@ Safecor Licence — see python/lib/LICENCE.md
 """
 
 import os
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -27,6 +29,7 @@ from safecor import (
     Topics,
 )
 from safecor import _direct_mount_manager as dmm
+from safecor import _xenstore as xs_mod
 
 DOMAIN = "app1"
 
@@ -604,6 +607,768 @@ class TestOnReadyAndQuery(DirectMountManagerBase):
         self.assertEqual(payload, {"domain_name": DOMAIN})
         self.assertFalse(m._DirectMountManager__my_config_event.is_set())
         self.assertTrue(started.wait(timeout=2))
+
+
+####
+# SFTP channel identity monitoring (issue #275)
+#
+MANGLE = "_DirectMountManager"
+
+
+def _wait_until(condition, timeout=2.0):
+    """Polls *condition* (10 ms period) until it is true or the timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return bool(condition())
+
+
+class TestChannelIdentityAction(unittest.TestCase):
+    """channel_identity_action: the pure decision over an identity snapshot.
+
+    The identity captured after a successful mount is
+    (peer domid, ring ref, event channel); the snapshot is the current
+    state of the channel node (the peer domid is the primary
+    discriminator).
+    """
+
+    @staticmethod
+    def _snapshot(domid=7, present=True, ring="ring1", event="evt1", parent=True):
+        return {
+            "domid": domid,
+            "present": present,
+            "ring": ring,
+            "event": event,
+            "parent_present": parent,
+        }
+
+    def test_no_identity_yet_is_same(self):
+        # No reference identity captured yet: the live mount is the
+        # reference, nothing can invalidate it.
+        self.assertEqual(dmm.channel_identity_action(None, self._snapshot()), "same")
+
+    def test_present_unchanged_is_same(self):
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), self._snapshot()), "same"
+        )
+
+    def test_domid_changed_is_kill(self):
+        snapshot = self._snapshot(domid=8)
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
+        )
+
+    def test_ring_changed_is_kill(self):
+        snapshot = self._snapshot(ring="ring2")
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
+        )
+
+    def test_event_changed_is_kill(self):
+        snapshot = self._snapshot(event="evt2")
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
+        )
+
+    def test_absent_same_domid_is_wait(self):
+        # Channel node absent with an unchanged domid: transient (a live
+        # restart of the channel), the mount may keep working.
+        snapshot = self._snapshot(present=False, ring=None, event=None)
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "wait"
+        )
+
+    def test_absent_domid_changed_is_kill(self):
+        snapshot = self._snapshot(domid=8, present=False, ring=None, event=None)
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
+        )
+
+    def test_absent_unknown_domid_is_wait(self):
+        # Domid cache unreadable (mid-restart): no definitive
+        # discriminator, wait.
+        snapshot = self._snapshot(domid=None, present=False, ring=None, event=None)
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "wait"
+        )
+
+    def test_present_unreadable_domid_is_same(self):
+        # Node present, domid unreadable, ring/event unchanged: same.
+        snapshot = self._snapshot(domid=None)
+        self.assertEqual(
+            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "same"
+        )
+
+
+class TestKillSshfsForIdentityChange(DirectMountManagerBase):
+    """The kill path: the whole sshfs session group goes down and the
+    watchdog (blocked on the process) drives the remount."""
+
+    def _armed_manager(self, proc):
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__sshfs_process = proc
+        m._DirectMountManager__mounted = True
+        return m
+
+    def test_kills_whole_session_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = os.path.join(tmp, "child.pid")
+            proc = subprocess.Popen(
+                ["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"],
+                start_new_session=True,
+            )
+            try:
+                self.assertTrue(_wait_until(lambda: os.path.exists(pidfile)))
+                m = self._armed_manager(proc)
+                with patch.object(dmm.subprocess, "run") as run_mock:
+                    m._DirectMountManager__kill_sshfs_for_identity_change()
+                proc.wait(timeout=10)
+
+                # The grandchild (sleep) is in the same session group: it
+                # must be dead too (os.kill(pid, 0) raises when the pid is
+                # gone; it may still be a zombie until it is reaped).
+                child = int(Path(pidfile).read_text())
+                self.assertTrue(
+                    _wait_until(lambda: _pid_gone(child), timeout=5.0),
+                    "the grandchild process survived the session group kill",
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            m = self.manager
+            self.assertIsNone(m._DirectMountManager__sshfs_process)
+            self.assertFalse(m._DirectMountManager__mounted)
+            self.assertTrue(run_mock.called)
+
+    def test_kill_wakes_watchdog(self):
+        proc = subprocess.Popen(["sh", "-c", "sleep 30 & wait"], start_new_session=True)
+        try:
+            m = self._armed_manager(proc)
+            work_event = m._DirectMountManager__work_event
+            work_event.clear()
+            m._DirectMountManager__start_watchdog()
+            with patch.object(dmm.subprocess, "run"):
+                m._DirectMountManager__kill_sshfs_for_identity_change()
+            self.assertTrue(
+                work_event.wait(timeout=10),
+                "the watchdog did not wake after the session group kill",
+            )
+            self.assertFalse(m._DirectMountManager__mounted)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_sigkill_fallback_after_term_timeout(self):
+        m = self.manager
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.wait.side_effect = [subprocess.TimeoutExpired("sshfs", 10), 0]
+        m._DirectMountManager__sshfs_process = proc
+        m._DirectMountManager__mounted = True
+        with (
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.subprocess, "run"),
+        ):
+            m._DirectMountManager__kill_sshfs_for_identity_change()
+        signals = [call.args[1] for call in killpg.call_args_list]
+        self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertFalse(m._DirectMountManager__mounted)
+
+    def test_process_already_gone(self):
+        m = self.manager
+        proc = MagicMock()
+        proc.pid = 99
+        m._DirectMountManager__sshfs_process = proc
+        m._DirectMountManager__mounted = True
+        with (
+            patch.object(dmm.os, "getpgid", side_effect=ProcessLookupError),
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.subprocess, "run"),
+        ):
+            m._DirectMountManager__kill_sshfs_for_identity_change()
+        killpg.assert_not_called()
+        proc.wait.assert_not_called()
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertFalse(m._DirectMountManager__mounted)
+
+
+def _pid_gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False  # exists but is not ours
+    return False
+
+
+class FakeChannelXS:
+    """Per-instance in-memory fake of ``xen.lowlevel.xs`` (mirrors the
+    emulator fake).
+
+    In addition to the emulator's silent ``write`` (no event), it provides
+    ``remove(txn, path)`` (fires the watches of the deleted path or of its
+    ancestors) and ``notify(path, token)`` (test helper: simulates the
+    creation event that ``write`` does not fire).
+    """
+
+    def __init__(self):
+        self.tree = {}
+        self.watches = {}
+        self.events = []
+
+    def transaction_start(self):
+        return 1
+
+    def transaction_end(self, txn, abort=False):
+        return 0
+
+    def read(self, txn, path):
+        val = self.tree.get(path)
+        return None if val is None else val.encode()
+
+    def ls(self, txn, path):
+        prefix = path.rstrip("/") + "/"
+        children = {
+            key[len(prefix) :].split("/", 1)[0]
+            for key in self.tree
+            if key.startswith(prefix)
+        }
+        return sorted(children) or None
+
+    def write(self, txn, path, value):
+        self.tree[path] = value
+
+    def watch(self, path, token):
+        self.watches[(path, token)] = True
+
+    def remove(self, txn, path):
+        prefix = path.rstrip("/")
+        subtree = [k for k in self.tree if k == prefix or k.startswith(prefix + "/")]
+        if not subtree:
+            raise OSError(f"node {path} does not exist")
+        for key in subtree:
+            del self.tree[key]
+        for wpath, token in list(self.watches):
+            wp = wpath.rstrip("/")
+            if wp == prefix or prefix.startswith(wp + "/"):
+                self.events.append((path, token))
+
+    def notify(self, path, token):
+        self.events.append((path, token))
+
+    def read_watch(self):
+        # Block (polling the queue) like the real binding; the reader
+        # thread is a daemon. Uses Event.wait (not time.sleep): a leaked
+        # reader thread must not trip a global time.sleep patch of an
+        # unrelated test running later in the suite.
+        while True:
+            if self.events:
+                return self.events.pop(0)
+            threading.Event().wait(0.01)
+
+
+class ChannelMonitorBase(DirectMountManagerBase):
+    """Base: a mounted manager with a XenStore over an in-memory fake tree
+    (the real XenStore class, issue #275 integration)."""
+
+    SFTP = f"/local/domain/system/vchan/{DOMAIN}/sftp"
+    PARENT = f"/local/domain/system/vchan/{DOMAIN}"
+    TOKEN = "direct-mount-sftp-channel"
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeChannelXS()
+        self._xapi_patcher = patch.object(
+            xs_mod, "xapi", MagicMock(xs=MagicMock(return_value=self.fake))
+        )
+        self._xapi_patcher.start()
+        self._system_patcher = patch.object(dmm, "System")
+        self._system_patcher.start()
+        dmm.System.domain_name.return_value = DOMAIN
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__running = True
+        # Record the identity actions decided by the watch callback.
+        self._actions = []
+        real_action = dmm.channel_identity_action
+
+        def _record(identity, snapshot):
+            action = real_action(identity, snapshot)
+            self._actions.append(action)
+            return action
+
+        self._action_patcher = patch.object(
+            dmm, "channel_identity_action", side_effect=_record
+        )
+        self._action_patcher.start()
+
+    def tearDown(self):
+        self._action_patcher.stop()
+        self._system_patcher.stop()
+        self.manager._DirectMountManager__stop_channel_monitor()
+        self._xapi_patcher.stop()
+        super().tearDown()
+
+    def _seed_channel(self, domid="7", ring="ring1", event="evt1"):
+        """Seeds the domid cache, the vchan parent node and the sftp channel.
+
+        The parent node is seeded with an empty value, as in the real tree:
+        the registration probes its existence with ``read_path(parent)``
+        (M-1: a vanished parent means the class dropped the watch).
+        """
+        self.fake.write(1, self.PARENT, "")
+        self.fake.write(1, "/local/domain/system/domids/sys-usb", domid)
+        self.fake.write(1, f"{self.SFTP}/ring-ref", ring)
+        self.fake.write(1, f"{self.SFTP}/event-channel", event)
+
+    def _monitor_active(self):
+        return self.manager._DirectMountManager__channel_monitor_active
+
+
+class TestWorkerIdentityKill(ChannelMonitorBase):
+    """Worker loop: a pending change request re-reads the channel snapshot
+    on the worker thread (M-1: the flag-only callback does not read
+    XenStore) and kills the session when the identity changed (the
+    watchdog drives the remount)."""
+
+    def test_worker_processes_kill_request(self):
+        m = self.manager
+        self._seed_channel()
+        m._DirectMountManager__xs = dmm.XenStore()
+        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
+        m._DirectMountManager__identity_change_requested = True
+        m._DirectMountManager__work_event.set()
+        # The channel was recreated with a new identity while the request
+        # was pending.
+        self.fake.write(1, "/local/domain/system/domids/sys-usb", "8")
+        self.fake.write(1, f"{self.SFTP}/ring-ref", "ring2")
+        self.fake.write(1, f"{self.SFTP}/event-channel", "evt2")
+        with (
+            patch.object(
+                m,
+                f"{MANGLE}__kill_sshfs_for_identity_change",
+                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
+            ) as kill_mock,
+            patch.object(m, f"{MANGLE}__do_work") as do_work,
+            patch.object(m, f"{MANGLE}__ensure_channel_monitor") as ensure_mock,
+        ):
+            m._DirectMountManager__worker_loop()
+        self.assertEqual(self._actions[-1], "kill")
+        kill_mock.assert_called_once()
+        do_work.assert_not_called()
+        ensure_mock.assert_not_called()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+
+    def test_worker_without_kill_request_does_the_work(self):
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__work_event.set()
+        with (
+            patch.object(
+                m,
+                f"{MANGLE}__handle_identity_change",
+            ) as handle_mock,
+            patch.object(m, f"{MANGLE}__do_work") as do_work,
+            patch.object(
+                m,
+                f"{MANGLE}__ensure_channel_monitor",
+                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
+            ) as ensure_mock,
+        ):
+            m._DirectMountManager__worker_loop()
+        handle_mock.assert_not_called()
+        ensure_mock.assert_called_once()
+        do_work.assert_called_once()
+
+
+class TestChannelMonitorIntegration(ChannelMonitorBase):
+    """Deferred watch registration and the change decisions over the fake
+    tree (deletion, re-creation, parent loss).
+
+    The watch callback is flag-only (M-1): it wakes the worker, which
+    re-reads the channel snapshot on its own XenStore instance and
+    decides with the pure ``channel_identity_action``. The tests drive
+    the worker explicitly (no live worker loop)."""
+
+    def test_deferred_registration_until_node_present(self):
+        # No sftp node yet: the registration is deferred (a watch on a
+        # missing subtree would be dropped by the XenStore class).
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertFalse(self._monitor_active())
+        self.assertFalse(self.fake.watches)
+        self.assertIsNone(self.manager._DirectMountManager__channel_identity)
+
+        # The node appears: the watch is registered and the identity
+        # captured.
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(self._monitor_active())
+        # The sftp node has no value: the watch lands on the parent
+        # directory (it fires when the node is created or deleted).
+        self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
+        self.assertEqual(
+            self.manager._DirectMountManager__channel_identity, (7, "ring1", "evt1")
+        )
+
+    def test_deletion_same_domid_waits(self):
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        m = self.manager
+        self._actions.clear()
+
+        # A sys-usb restart tears the channel down: the sftp subtree is
+        # deleted, the domid cache is updated on the next cache refresh.
+        # The flag-only callback only wakes the worker (M-1).
+        self.fake.remove(1, self.SFTP)
+        self.assertTrue(
+            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
+            "the flag-only callback did not wake the worker after the deletion",
+        )
+        # The worker re-reads the snapshot: same domid for now, node
+        # absent → the decision is "wait" (no kill), the mount is kept
+        # alive while the channel is absent.
+        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+            m._DirectMountManager__handle_identity_change()
+        self.assertEqual(self._actions[-1], "wait")
+        kill_mock.assert_not_called()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_recreation_new_identity_kills(self):
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        m = self.manager
+        self._actions.clear()
+
+        # sys-usb comes back with a new domid and a new channel: the
+        # captured identity (7, ring1, evt1) no longer matches. The
+        # flag-only callback wakes the worker (M-1); the re-creation
+        # fires the parent watch (the silent write is complemented by
+        # the creation event, as in the emulator).
+        self.fake.write(1, "/local/domain/system/domids/sys-usb", "8")
+        self.fake.write(1, f"{self.SFTP}/ring-ref", "ring2")
+        self.fake.write(1, f"{self.SFTP}/event-channel", "evt2")
+        self.fake.notify(self.SFTP, self.TOKEN)
+        self.assertTrue(
+            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
+            "the flag-only callback did not wake the worker after the re-creation",
+        )
+        # The worker re-reads the snapshot and decides "kill": the sshfs
+        # session group goes down (the watchdog drives the remount).
+        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+            m._DirectMountManager__handle_identity_change()
+        self.assertEqual(self._actions[-1], "kill")
+        kill_mock.assert_called_once()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+        self.assertTrue(m._DirectMountManager__work_event.is_set())
+
+    def test_recreation_same_identity_no_kill(self):
+        # A transient event with the same identity (e.g. a watch re-sync
+        # with unchanged data): the flag-only callback wakes the worker,
+        # which re-reads the snapshot and decides "same": no kill.
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        m = self.manager
+        self._actions.clear()
+        self.fake.notify(self.SFTP, self.TOKEN)
+        self.assertTrue(
+            _wait_until(lambda: m._DirectMountManager__identity_change_requested)
+        )
+        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+            m._DirectMountManager__handle_identity_change()
+        self.assertEqual(self._actions[-1], "same")
+        kill_mock.assert_not_called()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+
+    def test_parent_absent_resets_monitor(self):
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        m = self.manager
+        monitor_instance = m._DirectMountManager__xs_monitor
+
+        # The whole per-domain vchan subtree is deleted (the sys-usb
+        # domain goes down): the flag-only callback wakes the worker,
+        # and the worker's next wake discards the monitor instance (the
+        # class may have dropped the watch, M-1) so that a fresh one is
+        # registered when the node comes back.
+        self.fake.remove(1, self.PARENT)
+        self.assertTrue(
+            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
+            "the flag-only callback did not wake the worker after the parent loss",
+        )
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertFalse(self._monitor_active())
+        self.assertIsNone(m._DirectMountManager__xs_monitor)
+        self.assertFalse(monitor_instance._XenStore__can_run)
+        # The node comes back: the worker registers a fresh instance.
+        self._seed_channel()
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(self._monitor_active())
+        self.assertIsNot(m._DirectMountManager__xs_monitor, monitor_instance)
+
+    def test_worker_reregisters_after_parent_return(self):
+        # The monitor was reset (parent lost), the node is back: the
+        # worker wake re-registers the watch.
+        self._seed_channel()
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        self.manager._DirectMountManager__stop_channel_monitor()
+        self.assertFalse(self._monitor_active())
+        self.manager._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(self._monitor_active())
+        self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
+
+
+class TestChannelMonitorEdges(DirectMountManagerBase):
+    """Edge branches of the channel monitoring (the deferred registration
+    and the change decisions themselves are covered by
+    TestChannelMonitorIntegration)."""
+
+    def test_ensure_skips_when_not_mounted(self):
+        m = self.manager
+        m._DirectMountManager__mounted = False
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertFalse(m._DirectMountManager__channel_monitor_active)
+        self.assertIsNone(m._DirectMountManager__xs)
+        self.assertIsNone(m._DirectMountManager__xs_monitor)
+
+    def test_ensure_survives_xenstore_constructor_failure(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        with patch.object(dmm, "XenStore", side_effect=RuntimeError("no xs")):
+            m._DirectMountManager__ensure_channel_monitor()
+        self.assertFalse(m._DirectMountManager__channel_monitor_active)
+        self.assertIsNone(m._DirectMountManager__xs)
+
+    def test_ensure_survives_xenstore_read_failure(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__xs = MagicMock(
+            read_children=MagicMock(side_effect=RuntimeError("gone")),
+        )
+        with patch.object(dmm, "System") as system:
+            system.domain_name.return_value = DOMAIN
+            m._DirectMountManager__ensure_channel_monitor()
+        self.assertFalse(m._DirectMountManager__channel_monitor_active)
+
+    def test_callback_is_flag_only(self):
+        # M-1: the watch callback must not read XenStore on the watch
+        # thread — it only flags the worker, which re-reads the snapshot
+        # and decides on its wake.
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock()
+        m._DirectMountManager__work_event.clear()
+        m._DirectMountManager__on_channel_event("some-value")  # must not raise
+        self.assertTrue(m._DirectMountManager__identity_change_requested)
+        self.assertTrue(m._DirectMountManager__work_event.is_set())
+        self.assertEqual(m._DirectMountManager__xs.mock_calls, [])
+
+    def test_callback_safety_net_disables_monitor(self):
+        # m-2: if the callback body fails (it only sets a flag, so this
+        # is a safety net), the monitor is disabled so the worker
+        # re-registers a fresh instance — the reader thread survives.
+        m = self.manager
+        m._DirectMountManager__channel_monitor_active = True
+        m._DirectMountManager__xs_monitor = MagicMock()
+        m._DirectMountManager__work_event = MagicMock()
+        m._DirectMountManager__work_event.set.side_effect = RuntimeError("boom")
+        with patch.object(dmm, "SysLogger") as sys_logger:
+            m._DirectMountManager__on_channel_event(None)  # must not raise
+        self.assertFalse(m._DirectMountManager__channel_monitor_active)
+        sys_logger.return_value.warning.assert_called_once()
+
+    def test_snapshot_without_xenstore_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = None
+        self.assertIsNone(m._DirectMountManager__read_channel_snapshot())
+
+    def test_snapshot_read_failure_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock(
+            read_children=MagicMock(side_effect=RuntimeError("gone")),
+        )
+        with patch.object(dmm, "System") as system:
+            system.domain_name.return_value = DOMAIN
+            self.assertIsNone(m._DirectMountManager__read_channel_snapshot())
+
+    def test_handle_identity_change_ignored_when_not_mounted(self):
+        m = self.manager
+        m._DirectMountManager__mounted = False
+        m._DirectMountManager__identity_change_requested = True
+        m._DirectMountManager__handle_identity_change()  # must not raise
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+
+    def test_handle_identity_change_ignored_without_identity_or_xs(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__identity_change_requested = True
+        m._DirectMountManager__channel_identity = None
+        m._DirectMountManager__handle_identity_change()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+        m._DirectMountManager__identity_change_requested = True
+        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
+        m._DirectMountManager__xs = None
+        m._DirectMountManager__handle_identity_change()
+        self.assertFalse(m._DirectMountManager__identity_change_requested)
+
+    def test_handle_identity_change_wait_keeps_mount(self):
+        # The node is absent but the domid is unchanged: the pure
+        # decision is "wait" — no kill, the mount is kept.
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
+        m._DirectMountManager__xs = MagicMock(
+            read=MagicMock(return_value="7"),
+            read_children=MagicMock(return_value=[]),
+            read_path=MagicMock(return_value=None),
+        )
+        with (
+            patch.object(dmm, "System") as system,
+            patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock,
+        ):
+            system.domain_name.return_value = DOMAIN
+            m._DirectMountManager__handle_identity_change()
+        kill_mock.assert_not_called()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_peer_domid_invalid_value_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock(
+            read=MagicMock(return_value="not-a-number")
+        )
+        self.assertIsNone(m._DirectMountManager__read_peer_domid())
+
+    def test_peer_domid_absent_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock(read=MagicMock(return_value=None))
+        self.assertIsNone(m._DirectMountManager__read_peer_domid())
+
+    def test_capture_keeps_previous_identity_on_read_failure(self):
+        m = self.manager
+        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
+        m._DirectMountManager__xs = MagicMock(
+            read_path=MagicMock(side_effect=RuntimeError("gone"))
+        )
+        with patch.object(dmm, "System") as system:
+            system.domain_name.return_value = DOMAIN
+            m._DirectMountManager__capture_channel_identity()
+        self.assertEqual(m._DirectMountManager__channel_identity, (7, "ring1", "evt1"))
+
+    def test_capture_skips_without_full_identity(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock(read_path=MagicMock(return_value=None))
+        with patch.object(dmm, "System") as system:
+            system.domain_name.return_value = DOMAIN
+            m._DirectMountManager__capture_channel_identity()
+        self.assertIsNone(m._DirectMountManager__channel_identity)
+
+    def test_kill_escalates_to_sigkill_when_term_ignored(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("sshfs", 10), None]
+        m._DirectMountManager__sshfs_process = proc
+        with (
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.os, "getpgid", return_value=1234),
+            patch.object(dmm.subprocess, "run"),
+        ):
+            m._DirectMountManager__kill_sshfs_for_identity_change()
+        killpg.assert_any_call(1234, signal.SIGTERM)
+        killpg.assert_any_call(1234, signal.SIGKILL)
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertFalse(m._DirectMountManager__mounted)
+
+    def test_kill_logs_when_sigkill_ignored(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.wait.side_effect = [
+            subprocess.TimeoutExpired("sshfs", 10),
+            subprocess.TimeoutExpired("sshfs", 10),
+        ]
+        m._DirectMountManager__sshfs_process = proc
+        with (
+            patch.object(dmm.os, "killpg"),
+            patch.object(dmm.os, "getpgid", return_value=1234),
+            patch.object(dmm.subprocess, "run"),
+            patch.object(dmm.Logger, "error") as error,
+        ):
+            m._DirectMountManager__kill_sshfs_for_identity_change()
+        error.assert_called_once()
+        self.assertFalse(m._DirectMountManager__mounted)
+
+    def test_kill_without_process_still_unmounts(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__sshfs_process = None
+        with patch.object(dmm.subprocess, "run"):
+            m._DirectMountManager__kill_sshfs_for_identity_change()
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertFalse(m._DirectMountManager__mounted)
+
+    def test_kill_sigkill_failure_is_swallowed(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("sshfs", 10), 0]
+        m._DirectMountManager__sshfs_process = proc
+        with (
+            patch.object(dmm.os, "killpg", side_effect=[None, ProcessLookupError]),
+            patch.object(dmm.os, "getpgid", return_value=1234),
+            patch.object(dmm.subprocess, "run"),
+        ):
+            m._DirectMountManager__kill_sshfs_for_identity_change()  # no raise
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertFalse(m._DirectMountManager__mounted)
+
+    def test_peer_domid_without_xenstore_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = None
+        self.assertIsNone(m._DirectMountManager__read_peer_domid())
+
+    def test_peer_domid_read_failure_is_none(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock(
+            read=MagicMock(side_effect=RuntimeError("gone"))
+        )
+        self.assertIsNone(m._DirectMountManager__read_peer_domid())
+
+    def test_stop_channel_monitor_survives_stop_failure(self):
+        m = self.manager
+        m._DirectMountManager__xs = MagicMock()
+        m._DirectMountManager__xs.stop.side_effect = RuntimeError("gone")
+        m._DirectMountManager__xs_monitor = MagicMock()
+        m._DirectMountManager__stop_channel_monitor()  # must not raise
+        self.assertIsNone(m._DirectMountManager__xs)
+        self.assertIsNone(m._DirectMountManager__xs_monitor)
+        self.assertFalse(m._DirectMountManager__channel_monitor_active)
+
+    def test_unmount_fallback_both_fail(self):
+        m = self.manager
+        with patch.object(
+            dmm.subprocess,
+            "run",
+            side_effect=[
+                subprocess.SubprocessError(1, ["fusermount"]),
+                subprocess.SubprocessError(1, ["umount"]),
+            ],
+        ):
+            m._DirectMountManager__unmount()  # must not raise
 
 
 if __name__ == "__main__":

@@ -20,6 +20,12 @@
 This repository is subject to a restrictive license.  
 You are **not allowed to fork, copy, modify, or reuse** this code in any form, including through GitHub features, **without explicit written permission** from the author.
 
+## ✨ Current features
+
+- **Safecor v2**: all domain-to-Dom0 channels run over PV channels (vchan) instead of serial channels.
+- **Direct USB mount**: a DomU with a `direct_mount` setting in its topology mounts the USB storage of `sys-usb` at `/media/usb` over a vchan SFTP channel.
+- The direct USB mounts now recover automatically after a `sys-usb` restart (the SFTP sessions are re-established on the new channels, no manual action).
+
 ## 📚 Documentation
 
 Newcomers should begin with the [architecture documentation](https://github.com/TristanIsrael/Safecor/wiki/Architecture) and the [security strategy](https://github.com/TristanIsrael/Safecor/wiki/Security)

@@ -3,9 +3,9 @@
 > **Scope**: the vchan tunnel manager and the SFTP channel supervisor, both
 > of which pin vchan servers to a domain's domid.
 >
-> **Last updated**: 2026-11-26
+> **Last updated**: 2026-12-01
 >
-> **Status**: Accepted (issue #275) — the `XenStore` class itself was informally hardware-validated on Saphir; the full-integration validation is the dedicated run 21 (see `docs/plans/test-channels-migration/run-21.md`)
+> **Status**: Accepted (issue #275) — the dedicated hardware validation, run 21 (see `docs/plans/test-channels-migration/run-21.md`), was **KO**: it exposed a missing Dom0 `xenbus` device grant, an orphaned doas conf, the `my_config` query flood, and the stale `sshfs` mount across a `sys-usb` restart. The follow-up fixes F1–F4 are implemented and pending a hardware re-validation (see the "Run 21" section below and [ADR 0007](0007-dom0-xenbus-grant.md)).
 
 ## Context
 
@@ -62,14 +62,54 @@ cache**:
   discovery-loop iteration.
 - **SFTP channels** survive domain self-restart via the supervisor thread.
 - **Security** — no `doas` grant is needed for domid cache maintenance:
-  `svc-vchan-tunnels` already has read/write access to the
-  ``/local/domain/system`` subtree through the xenstore permissions granted
-  by `set-xenstore-permissions.sh` (group `safecor` on `/dev/xen/xenbus`).
-  The dedicated grant file `conf/doas-svc-vchan-tunnels.conf` was **removed**
-  (attack-surface reduction, design rule #10).
+  the ``/local/domain/system`` subtree ACLs are granted by
+  `set-xenstore-permissions.sh`, and the ``/dev/xen/xenbus`` device grant is
+  per side (Dom0: the `KERNEL=="xenbus"` udev rule + the initd fallback,
+  [ADR 0007](0007-dom0-xenbus-grant.md); DomU: the controller initd).  Run 21
+  showed the original documentation of this premise was false on Dom0 — the
+  node was left `root:root` — which is why ADR 0007 exists.  The dedicated
+  grant file `conf/doas-svc-vchan-tunnels.conf` was **removed** from the
+  package, and the orphaned copy it left on upgraded systems is now removed
+  by the `post-install`/`post-deinstall` hooks (run 21 found it still present
+  after the upgrade — design rule #10).
 - **Self-restart of CORE domains** (the original issue #275 scenario) now
   works end-to-end: Dom0 accepts → domain self-reboots → vchan tunnel manager
   self-heals the cache → supervisor thread restarts SFTP channels.
+
+## Run 21 (hardware validation) and follow-ups
+
+The dedicated run 21 validated the mechanism but was KO end-to-end:
+
+- **KO** — on Dom0, `/dev/xen/xenbus` was `crw-rw---- root root`: no Dom0
+  udev/initd grant existed, so the documented "group `safecor` on
+  `/dev/xen/xenbus`" premise was false (the discovery loop, running as
+  `svc-vchan-tunnels`, kept working, consistent with libxenstore falling
+  back to the xenstored loopback TCP listener — see
+  [ADR 0007](0007-dom0-xenbus-grant.md) for the residual).
+- **KO** — the orphaned `/etc/doas.d/svc-vchan-tunnels.conf` of an older
+  install survived the package upgrade.
+- **KO** — after a `sys-usb` self-restart, the tunnel self-heal worked (msg /
+  input re-pinned on the new domid), but the direct mounts did not recover:
+  the channel data was recreated by the new domain while the stale `sshfs`
+  mount kept running (killing it by hand let the watchdog re-mount — no
+  automatic detection), and the `my_config` request flood (periodic query)
+  resumed on the restarted domain.
+
+Fixes (implemented on `version-2`, pending hardware re-validation):
+
+- **F1** — Dom0 `xenbus` grant: `KERNEL=="xenbus"` udev rule + the initd
+  fallback (wait / `chgrp` / `chmod`), [ADR 0007](0007-dom0-xenbus-grant.md).
+- **F2** — the `SysUsbController` `my_config` query is one-shot: the
+  direct-mount pairs are cached for the controller's lifetime (unknown until
+  a definitive answer arrives, then never queried again), and a timeout is
+  never conflated with "no domains" (the `None` / `[]` split, NFR-3).
+- **F3** — the direct-mount manager watches its own vchan channel node in
+  xenstore (deferred `XenStore.monitor` registration) and re-mounts when the
+  channel identity changes or the node is deleted and recreated — the
+  stale-`sshfs` recovery path.
+- **F4** — the `post-install` / `post-deinstall` hooks remove the orphaned
+  `/etc/doas.d/svc-vchan-tunnels.conf` (idempotent; covers fresh installs
+  and upgrades).
 
 ## References
 

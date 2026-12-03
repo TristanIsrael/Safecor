@@ -2,7 +2,7 @@
 
 > **Scope**: the MQTT contract between the Safecor platform and a product — topics, payloads, message shapes, and who answers. This is the **offline** reference (copy of the Wiki `Protocol` page, **code-authoritative names**, with the mismatches noted inline).
 >
-> **Last updated**: 2026-11-25
+> **Last updated**: 2026-12-02
 >
 > **Code**: `_topics.py` (topic names), `_request_factory.py` / `_response_factory.py` / `_notification_factory.py` (payloads), `_dom0_controller.py` / `_sys_usb_controller.py` (handlers).
 
@@ -324,6 +324,8 @@ Log events are **notifications** published by the `Logger` of any domain (and by
 ```
 
 - `domains[].domain_type` (int): 1 = core, 2 = business. `domains[].direct_mount`: the [direct mount](../architecture/components/direct-usb-mount.md) configuration, or null.
+
+**Requester contract** (NFR-3): the requester issues the query **once at subscribe/startup** and **caches the response for the process lifetime** — it never queries again once the answer is known (a still-unknown answer is re-queried once per supervisor tick until it is known, then never). A **timeout is "unknown"**: it must never be treated as "no domains" (the unknown and the genuinely-empty answer are distinct states — an empty `domains[]` answer is a definitive "no direct-mount domain", while no answer in time is simply not known yet).
 
 ## Notes
 

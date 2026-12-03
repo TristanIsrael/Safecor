@@ -548,9 +548,24 @@ class SysUsbController:
         self.__channels_thread_started = False
         self.__supervisor_thread_started = False
 
-        # One-shot my_config query (see __query_direct_mount_domains)
+        # One-shot my_config query (see __query_direct_mount_domains).
+        # __my_config_query_lock pins the ownership of the two shared
+        # fields below: at most one query is in flight at a time, and the
+        # in-flight query owns the fields for the duration of publish+wait
+        # (a concurrent caller blocks on the lock instead of issuing a
+        # duplicate request).
         self.__my_config_result = None
         self.__my_config_event = threading.Event()
+        self.__my_config_query_lock = threading.Lock()
+
+        # The direct_mount domains of the topology (name, MountMode pairs),
+        # answered by the one-shot my_config query: None = unknown (no
+        # definitive answer yet — the supervisor retries the query once per
+        # tick), [] = known empty (no direct_mount domain in the topology).
+        # The two states must never be conflated: an unknown answer is not
+        # "no domains" (the former `pairs = query() or []` treated a
+        # timeout as an empty topology).
+        self.__direct_mount_pairs: list[tuple[str, MountMode]] | None = None
 
     def __del__(self):
         self.__can_run = False
@@ -1018,11 +1033,23 @@ class SysUsbController:
         The ``direct_mount_domains`` field is computed globally and never
         filtered, so requiring it to be fully present alongside ``sys-usb``
         reliably discriminates the full topology from a filtered response.
+
+        A malformed payload (a non-dict domain entry, a non-iterable
+        field) is not accepted: the in-flight query times out and the
+        topology stays unknown (the supervisor retries the query on its
+        next tick).
         """
-        domain_names = {d.get("name") for d in payload.get("domains", [])}
-        if "sys-usb" not in domain_names:
+        try:
+            domain_names = {d.get("name") for d in payload.get("domains", [])}
+            if "sys-usb" not in domain_names:
+                return False
+            return domain_names >= set(payload.get("direct_mount_domains", []))
+        except (AttributeError, TypeError):
+            Logger().error(
+                "Malformed my_config response payload "
+                f"({payload!r}), the topology stays unknown"
+            )
             return False
-        return domain_names >= set(payload.get("direct_mount_domains", []))
 
     def __query_direct_mount_domains(self) -> list[tuple[str, MountMode]] | None:
         """One-shot my_config query: the direct_mount domains of the topology.
@@ -1032,18 +1059,39 @@ class SysUsbController:
         routed here by __on_mqtt_message. The bounded wait runs in the
         channel thread, so it does not block the MQTT callbacks (NFR-1).
 
+        The call is serialized by __my_config_query_lock: at most one query
+        is in flight at a time, and the in-flight query owns the shared
+        __my_config_result / __my_config_event fields (a concurrent caller
+        blocks on the lock instead of issuing a duplicate request).
+
         Returns:
             The (name, MountMode) pairs of the enabled domains, or None if
-            no definitive answer arrived in time (NFR-3: no retry).
+            no definitive answer arrived in time, or if the answer is
+            malformed (cannot be parsed, an error is logged) (NFR-3: no
+            retry).
         """
-        self.__my_config_result = None
-        self.__my_config_event.clear()
-        self.mqtt_client.publish(f"{Topics.MY_CONFIG}/request", {})
-        if not self.__my_config_event.wait(timeout=MY_CONFIG_QUERY_TIMEOUT):
-            return None
-        if self.__my_config_result is None:
-            return None
-        return parse_direct_mount_domains(self.__my_config_result)
+        with self.__my_config_query_lock:
+            self.__my_config_result = None
+            self.__my_config_event.clear()
+            self.mqtt_client.publish(f"{Topics.MY_CONFIG}/request", {})
+            if not self.__my_config_event.wait(timeout=MY_CONFIG_QUERY_TIMEOUT):
+                return None
+            if self.__my_config_result is None:
+                return None
+            try:
+                return parse_direct_mount_domains(self.__my_config_result)
+            except Exception as e:
+                # A malformed topology answer is not a definitive answer:
+                # the cache stays unknown (None) and the caller (the
+                # startup thread or the supervisor) retries the query on
+                # its next pass.
+                self.__log_channel_event(
+                    f"The my_config answer could not be parsed ({e}): "
+                    f"{self.__my_config_result!r}; the direct_mount "
+                    "domains are still unknown",
+                    level="error",
+                )
+                return None
 
     def __log_channel_event(self, message: str, level: str = "info") -> None:
         """Emits a channel-lifecycle event through Logger and the local log file.
@@ -1056,6 +1104,8 @@ class SysUsbController:
         """
         if level == "error":
             Logger().error(message)
+        elif level == "warning":
+            Logger().warning(message)
         else:
             Logger().info(message)
         try:
@@ -1104,27 +1154,40 @@ class SysUsbController:
     def __start_direct_mount_channels(self) -> None:
         """Starts the SFTP channels of the direct_mount domains (dedicated thread).
 
-        The my_config query is one-shot (NFR-3): if it fails the component
-        stays STARTING (visible in the diagnostics) instead of retrying.
-        The domid of each domain is fetched with a bounded wait (1 s interval,
-        60 s per domain timeout): Dom0 registers the domids at domain creation,
-        which may happen after the channel thread begins on slow boots.
+        The my_config query is one-shot (NFR-3): the topology is asked once.
+        If a definitive answer arrives (possibly empty), it is stored in the
+        pair cache (``__direct_mount_pairs``) and every later reconciliation
+        (supervisor, liveness checks) runs from that cache — the query is
+        never issued again. If no answer arrives in time (timeout), the cache
+        stays unknown (None) and the channel supervisor takes over: it
+        retries the query once per tick until the topology is known, then
+        starts the channels itself. The domid of each domain is fetched with
+        a bounded wait (1 s interval, 60 s per domain timeout): Dom0
+        registers the domids at domain creation, which may happen after the
+        channel thread begins on slow boots.
         If a domid is not found after the timeout, the channel is skipped with
         an ERROR event naming the domain, and the component stays STARTING.
         After all channels are started, a liveness verification (pidfiles +
         socket, ~1 s settle) runs; if it fails the channel is marked failed.
         READY is published only when every channel has started and is alive;
         otherwise the component stays STARTING with an ERROR event summarizing
-        the failed domains. Each channel-lifecycle event is logged both to the
-        MQTT Logger and to /var/log/safecor/direct-mount.log (best-effort).
+        the failed domains (the supervisor re-checks and publishes READY as
+        soon as all channels are alive). Each channel-lifecycle event is
+        logged both to the MQTT Logger and to
+        /var/log/safecor/direct-mount.log (best-effort).
         """
         pairs = self.__query_direct_mount_domains()
         if pairs is None:
             self.__log_channel_event(
                 "The direct_mount domains could not be determined "
-                "(my_config timeout), the SFTP channels are not started"
+                "(my_config timeout); the channel supervisor will retry the "
+                "query until the topology is known",
+                level="warning",
             )
             return
+        # The topology is now known for the process lifetime: the supervisor
+        # reconciles from this cache and never queries again (NFR-3).
+        self.__direct_mount_pairs = pairs
 
         if not pairs:
             self.__log_channel_event("No domain with direct_mount in the topology")
@@ -1236,26 +1299,74 @@ class SysUsbController:
     def __channel_supervisor(self) -> None:
         """Periodic supervisor for the SFTP channels.
 
-        Runs every ``CHANNEL_SUPERVISOR_INTERVAL`` seconds. For each tracked
-        channel, checks that the cached domid still matches the live domid in
-        Xenstore.  If a channel has stopped (vchan server exit) the supervisor
-        detects the death and restarts it with the current domid.  If a
-        channel's domain has disappeared the channel is gracefully stopped.
+        Runs every ``CHANNEL_SUPERVISOR_INTERVAL`` seconds. The tick works
+        from the pair cache (``__direct_mount_pairs``), which holds the
+        direct_mount domains answered by the one-shot my_config query
+        (NFR-3):
+
+        - **Unknown topology (None)** — the startup-time query timed out.
+          The supervisor issues exactly one my_config query per tick (the
+          queries are serialized by ``__my_config_query_lock``: at most one
+          in flight) and keeps the cache unknown on a timeout or a
+          malformed (unparseable) answer (an error or warning is logged).
+          A definitive answer — possibly empty — is cached for the process
+          lifetime and the query is never issued again.
+        - **Known topology (list, possibly empty)** — the cached domids are
+          refreshed from the Dom0 XenStore cache, the channels are
+          reconciled against the live state, and READY is published as soon
+          as every channel has a domid and is alive.
+
+        The tick body is wrapped in a try/except: a failed tick is logged
+        and the periodic reconciliation continues (the supervisor thread
+        never dies from a transient error).
+
+        For each tracked channel the reconcile checks that the cached domid
+        still matches the live domid in XenStore. If a channel has stopped
+        (vchan server exit) the supervisor detects the death and restarts it
+        with the current domid. If a channel's domain has disappeared the
+        channel is gracefully stopped.
 
         This is the **self-heal** path for issue #275: when a CORE domain
         (e.g. sys-usb) restarts itself, the vchan server on Dom0 is pinned to
-        the old domid and dies.  The supervisor detects the death, resolves the
-        new live domid, and restarts the channel with the correct domid so that
-        the direct mount feature recovers without manual intervention.
+        the old domid and dies. The supervisor detects the death, resolves the
+        new live domid, and restarts the channel with the correct domid so
+        that the direct mount feature recovers without manual intervention.
         """
         while self.__can_run:
-            # Update domids BEFORE reconcile so that a freshly rebooted
-            # channel is restarted with the correct domid, not the stale one.
-            self.__update_cached_domids()
-            self.__reconcile_channels()
+            try:
+                pairs = self.__direct_mount_pairs
+                if pairs is None:
+                    pairs = self.__query_direct_mount_domains()
+                    if pairs is None:
+                        self.__log_channel_event(
+                            "The direct_mount domains are still unknown "
+                            "(my_config timeout); retrying the query",
+                            level="warning",
+                        )
+                    else:
+                        self.__direct_mount_pairs = pairs
+                        self.__log_channel_event(
+                            f"Direct_mount domains determined: "
+                            f"{[name for name, _ in pairs]}"
+                        )
+                if pairs is not None:
+                    # Update domids BEFORE reconcile so that a freshly
+                    # rebooted channel is restarted with the correct
+                    # domid, not the stale one.
+                    self.__update_cached_domids(pairs)
+                    self.__reconcile_channels(pairs)
+                    self.__check_direct_mount_ready(pairs)
+            except Exception as e:
+                # A tick must never kill the supervisor thread: log the
+                # error and keep the periodic reconciliation running (the
+                # next tick retries the query and/or the reconcile).
+                self.__log_channel_event(
+                    f"The channel supervisor tick failed: {e}",
+                    level="error",
+                )
             time.sleep(CHANNEL_SUPERVISOR_INTERVAL)
 
-    def __update_cached_domids(self) -> None:
+    def __update_cached_domids(self, pairs: list[tuple[str, MountMode]]) -> None:
         """Reads the live domids from the Dom0 cache and updates the cache dict.
 
         The authoritative domid source for a DomU (sys-usb) is the Dom0 cache at
@@ -1265,21 +1376,26 @@ class SysUsbController:
         scan used on Dom0 (create-vchan-tunnels.py, ADR 0006) is not available
         here.
 
+        ``pairs`` is the cached direct_mount topology (see
+        ``__channel_supervisor``) — the topology is known, so no my_config
+        query is issued here.
+
         Idempotent: only overwrites when the new value differs.  A None
         result (domain not yet in cache) keeps the last known value — the
         domain may have been rebooted and its new domid is still propagating.
         """
-        pairs = self.__query_direct_mount_domains()
-        if pairs is None:
-            return
         for name, _ in pairs:
             domid = self.__read_cached_domid(name)
             current = self.__channels_domids.get(name)
             if domid is not None and domid != current:
                 self.__channels_domids[name] = domid
 
-    def __reconcile_channels(self) -> None:
+    def __reconcile_channels(self, pairs: list[tuple[str, MountMode]]) -> None:
         """Reconciles active channels against live Xenstore.
+
+        ``pairs`` is the cached direct_mount topology (see
+        ``__channel_supervisor``) — the topology is known, so no my_config
+        query is issued here.
 
         For every domain name in the cached domids map:
 
@@ -1296,7 +1412,6 @@ class SysUsbController:
            no channel yet. Start it with the topology mode.
         """
         # Build a live-domid map so we can detect domid changes.
-        pairs = self.__query_direct_mount_domains() or []
         live_domids: dict[str, int] = {}
         for name, _ in pairs:
             domid = self.__channels_domids.get(name)
@@ -1373,30 +1488,58 @@ class SysUsbController:
                     )
 
         # Check for domains that have direct_mount but no channel yet.
-        if pairs is not None:
-            direct_mount_names = {name for name, _ in pairs}
-
-            for name in direct_mount_names:
-                if name not in self.__sftp_channels:
-                    live_domid = self.__channels_domids.get(name)
-                    if live_domid is not None:
-                        mode = mode_map.get(name, MountMode.RW.value)
+        for name, _ in pairs:
+            if name not in self.__sftp_channels:
+                live_domid = self.__channels_domids.get(name)
+                if live_domid is not None:
+                    mode = mode_map.get(name, MountMode.RW.value)
+                    self.__log_channel_event(
+                        f"Missing channel for {name} (domid {live_domid}), starting"
+                    )
+                    if self.__run_channels_helper(
+                        {
+                            "action": "start",
+                            "name": name,
+                            "domid": live_domid,
+                            "mode": mode,
+                        }
+                    ):
+                        self.__sftp_channels.append(name)
+                        self.__channels_domids[name] = live_domid
                         self.__log_channel_event(
-                            f"Missing channel for {name} (domid {live_domid}), starting"
+                            f"Channel for {name} started (domid {live_domid})"
                         )
-                        if self.__run_channels_helper(
-                            {
-                                "action": "start",
-                                "name": name,
-                                "domid": live_domid,
-                                "mode": mode,
-                            }
-                        ):
-                            self.__sftp_channels.append(name)
-                            self.__channels_domids[name] = live_domid
-                            self.__log_channel_event(
-                                f"Channel for {name} started (domid {live_domid})"
-                            )
+
+    def __check_direct_mount_ready(self, pairs: list[tuple[str, MountMode]]) -> None:
+        """Publishes READY once every channel has a domid and is alive.
+
+        Called by the channel supervisor after the domids have been
+        refreshed and the channels reconciled (see
+        ``__channel_supervisor``). The transition is idempotent: if the
+        component is already READY (the startup thread verified the
+        channels right after starting them) nothing happens.
+
+        A known empty topology (``pairs == []``) is READY immediately.
+        Otherwise every pair must have a cached domid and its channel must
+        pass the liveness verification (``__is_channel_alive``) — this is
+        what releases the component from STARTING when the startup-time
+        my_config query timed out and the supervisor recovered the
+        topology (issue #275, run-21).
+        """
+        if self.__direct_mount_state == ComponentState.READY:
+            return
+        if not pairs:
+            self.__log_channel_event(
+                "No domain with direct_mount in the topology — component READY"
+            )
+            self.__set_direct_mount_state(ComponentState.READY)
+            return
+        for name, _ in pairs:
+            domid = self.__channels_domids.get(name)
+            if domid is None or not self.__is_channel_alive(name, domid):
+                return
+        self.__log_channel_event("All SFTP channels are alive — component READY")
+        self.__set_direct_mount_state(ComponentState.READY)
 
     def __is_channel_alive(self, name: str, expected_domid: int) -> bool:
         """Returns True if the vchan server of *name* is alive.

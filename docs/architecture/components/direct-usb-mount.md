@@ -2,7 +2,7 @@
 
 > **Scope**: the `direct_mount` feature — a DomU mounts `/media/usb` directly from `sys-usb` over a vchan SFTP channel (sshfs).
 >
-> **Last updated**: 2026-11-25
+> **Last updated**: 2026-12-02
 >
 > **Main artifacts**: `SysUsbController` + the `safecor_direct_mount` component (`_sys_usb_controller.py`, sys-usb), the `safecor-dm-channels.py` root helper (sys-usb), `DirectMountManager` (`_direct_mount_manager.py`, DomU), the `sftp` vchan channel, `sshfs`.
 
@@ -33,7 +33,7 @@ application (DomU) opens files under /media/usb
 
 **Security constraints on the server side**: the `sftp-server` runs in a **per-session bubblewrap sandbox** (`bwrap`, spawned by socat for every connection — no boot-time assembly). The sandbox root is a **private tmpfs** that exists only for the duration of the session: nothing it creates ever reaches the host filesystem or the client's sshfs view. `/media/usb` is bound at the same path (read-only for the `ro` channels) and made the working directory, so the served SFTP root is exactly the USB mount tree. The `sftp-server` binary, the `setpriv` helper (its path is resolved with `shutil.which` at start — it moves across Alpine releases) and the shared libraries `setpriv` needs (resolved with `ldd` at start, so the bind list stays correct across util-linux versions), a **minimal one-account `/etc/passwd`** (written at start, providing only the account the server runs as — `sftp-server` 10+ refuses to start if its own uid is not in `/etc/passwd`), and the musl dynamic loader are bound in read-only; a fresh `/dev` is mounted and the pid/ipc/uts/net namespaces are unshared. The `sftp-server` runs as the dedicated `svc-sys-usb-sftp` service account with no capabilities: `setpriv` (bound in read-only) drops to the account inside the sandbox before exec, and only `CAP_SETUID`, `CAP_SETGID` and `CAP_SETPCAP` remain in the bounding set for the short-lived root switch — the disks are owned by the account (mdev mount options), so no DAC override is needed. `bwrap` pivots twice into the new root and detaches the old one, so the host root filesystem is unreachable from the sandbox (unlike a plain chroot, which a root process can escape). The `sftp-server` is read-only when the channel mode is `ro`, applies request filters and a restrictive umask, and only the domains listed in the topology are authorized (one server per authorized domain).
 
-When a USB disk is added, removed or changed, the mdev hook (`mdev-usb-storage.sh`) kills the existing sftp sessions: each session's sandbox is a mount-table snapshot taken at spawn, so the clients' sshfs (with the `reconnect` option) must reconnect to pick up the new mount state.
+When a USB disk is added, removed or changed, the mdev hook (`mdev-usb-storage.sh`) unconditionally kills the existing sftp sessions — on **every** disk event the anchored pattern `pkill -f "^bwrap.*sftp-server"` matches the bwrap sandbox monitors only (never the one-shot socat listeners) — because each session's sandbox is a mount-table snapshot taken at spawn, so existing sessions do not see the new (or gone) disk mount and the clients' sshfs (with the `reconnect` option) must reconnect into fresh sandboxes. Disk events only kill the sandboxed sftp sessions: they **never touch the vchan channel node** in xenstore — the channel outlives the disk events, so the channel-identity machinery below reacts only to a real channel change, not to disk activity.
 
 ## The `safecor_direct_mount` component (the single synchronization point)
 
@@ -41,11 +41,11 @@ The readiness of the SFTP side is published as the state of the **`safecor_direc
 
 | State | Meaning |
 |-------|---------|
-| `STARTING` | boot: the SFTP channels are not up yet (domid resolution, channel start, liveness verification), or the one-shot `my_config` query timed out, or the start pass failed (domid timeout, helper error, liveness verification failure — an `error` event names the failed domains and the local log records it). The component does **no retry** itself: recover with `rc-service safecor-sys-usb-controller restart`. Visible in the diagnostics as the SFTP side being broken while the disks are fine. |
-| `READY` | every `direct_mount` SFTP channel is started **and verified alive** (pidfiles + UNIX socket, ~1 s settle after the helper), **or** there is zero `direct_mount` domain. |
+| `STARTING` | boot: the SFTP channels are not up yet (domid resolution, channel start, liveness verification), or the direct_mount topology is still **unknown** (no definitive `my_config` answer yet — the channel supervisor re-queries **once per tick** until it is known, then never again), or the start pass failed (domid timeout, helper error, liveness verification failure — an `error` event names the failed domains and the local log records it). Once the topology is **known**, a start failure keeps the component `STARTING` with no retry: recover with `rc-service safecor-sys-usb-controller restart`. Visible in the diagnostics as the SFTP side being broken while the disks are fine. |
+| `READY` | every `direct_mount` SFTP channel is started **and verified alive** (pidfiles + UNIX socket, ~1 s settle after the helper), **or** the topology is **known empty** (zero `direct_mount` domains). |
 | `OFF` | sys-usb is shutting down or restarting: the consumers unmount. |
 
-The controller resolves the topology with a **one-shot `my_config` query** (a bounded wait in a dedicated thread, NFR-1), resolves each domain's domid with a **bounded wait** (polling every 1 s, 60 s timeout per domain — blocking is allowed in the dedicated channel thread, NFR-1), starts/stops the per-domain channels through the **`safecor-dm-channels.py`** root helper (run via `doas`, the only privilege elevation — the per-session sandbox needs a root parent to drop to the `svc-sys-usb-sftp` account), and **verifies each started channel is alive** (pidfiles + UNIX socket) before publishing `READY` — a start failure keeps the component `STARTING` (issue #270). Every channel-lifecycle event is appended to the local persistent log `/var/log/safecor/direct-mount.log` (created by the controller initd, owned by `svc-sys-usb-controller`), complementing the ephemeral MQTT `Logger`.
+The controller resolves the topology with a **one-shot `my_config` query** (a bounded wait in the dedicated channel thread, NFR-1): exactly one request is published and awaited until a definitive answer arrives, and **the answer (the list of direct-mount domains) is then cached for the process lifetime — never queried again once known**. The two states are never conflated (NFR-3): *unknown* (no definitive answer yet, e.g. the query timed out) is re-queried **once per supervisor tick** until it becomes known, while *known empty* (no direct-mount domain in the topology) is a definitive answer — a timeout is never treated as "no domains". The in-flight query is owned by a lock (at most one in flight at a time), so the shared answer interception in `__on_mqtt_message` is exercised from both the startup thread and the supervisor thread without a duplicate request. Each domain's domid is resolved with a **bounded wait** (polling every 1 s, 60 s timeout per domain — blocking is allowed in the dedicated channel thread, NFR-1), starts/stops the per-domain channels through the **`safecor-dm-channels.py`** root helper (run via `doas`, the only privilege elevation — the per-session sandbox needs a root parent to drop to the `svc-sys-usb-sftp` account), and **verifies each started channel is alive** (pidfiles + UNIX socket) before publishing `READY` — a start failure on a known topology keeps the component `STARTING` (issue #270). Every channel-lifecycle event is appended to the local persistent log `/var/log/safecor/direct-mount.log` (created by the controller initd, owned by `svc-sys-usb-controller`), complementing the ephemeral MQTT `Logger`. Documented residual: a **late duplicate** `my_config` response to a query that already timed out could still be accepted as the definitive answer — an accepted risk on the internal bus (the request is an ephemeral publish, and a duplicate response to the same one-shot query carries the same topology).
 
 The `my_config` response topic (`system/topology/my_config/response`) is shared by all topology requesters: the controller publishes `{}` (no filter) to get the **full** topology, while the local `DirectMountManager` on sys-usb publishes `{"domain_name": "sys-usb"}` to get a **filtered** response (only sys-usb in `domains`). The controller's accept filter (`__accept_my_config_response`) therefore requires **both** that `sys-usb` is present in the `domains` list **and** that every name listed in `direct_mount_domains` is also present. The `direct_mount_domains` field is computed globally in `create_my_config` and is never filtered per request, making it a reliable discriminator to distinguish the full topology from a filtered response (issue #273).
 
@@ -67,7 +67,17 @@ Runs as a standalone process in the DomU. **Event-driven (NFR-3)** — it keeps 
    - `READY` + mode known + not mounted ⇒ generate the `vchan-sftp` script and mount `/media/usb` with sshfs (read-only option when the mode is `ro`), then start a watchdog thread blocked on the sshfs process.
    - `OFF` ⇒ unmount.
    - `STARTING` ⇒ nothing (the mount waits for `READY`).
-4. The **watchdog** is blocked on the sshfs process (an event, not a poll): when sshfs dies it remounts, unless the process is stopping or the component is `OFF`.
+4. The **watchdog** is blocked on the sshfs process (an event, not a poll): when sshfs dies it remounts, unless the process is stopping or the component is `OFF` (this also covers the identity-change kill of point 5 — the watchdog is the single remount point).
+5. The **channel identity monitor** (issue #275): after a successful mount, the manager captures the SFTP channel **identity** — (peer domid, ring ref, event channel) — from xenstore, and watches its own channel node with a **deferred** `XenStore.monitor`: the registration is checked on every worker wake (1 s period) and the watch runs on a **dedicated** `XenStore` instance, separate from the worker's own instance (one instance per thread). The watch callback is **flag-only** — it sets a change flag and wakes the worker, with no XenStore read on the watch thread; the worker then re-reads the channel snapshot and decides with the pure function `channel_identity_action(identity, snapshot)` (a change is therefore detected with a ~1 s latency). When the watched parent node vanishes while a watch is active (the class may have dropped the watch) or a registration fails, the worker discards the monitor instance and registers a fresh one on the next wake — at most one live monitor instance at a time; a callback that itself fails is disabled by a safety net and the worker likewise re-registers a fresh instance. On each change notification the decision table below applies:
+
+    | Snapshot against the captured identity | Action |
+    |---|---|
+    | Identity unchanged | keep the mount |
+    | Channel node absent, peer domid unchanged | **wait** — transient (the channel is being recreated); the node will come back |
+    | Peer domid changed (a sys-usb restart) | **kill** the sshfs session group |
+    | Channel node present, (ring ref, event channel) differs | **kill** the sshfs session group |
+
+    On **kill**, the worker thread (never the watch callback, NFR-1) terminates the sshfs **process group** (sshfs is started in its own session: `SIGTERM` to the group, ~10 s bounded wait, then `SIGKILL`), unmounts and clears the mount state; the **watchdog** (point 4) then remounts against the new channel. This is the client-side self-heal of the run-21 stale-mount failure: when `sys-usb` restarts, the channel node is deleted and recreated (new domid, new ring), and the stale `sshfs` session pinned to the old ring would otherwise keep running on top of the recreated channel data. Documented residual: a restart that reuses the **same** domid *and* the same ring/event ids cannot change the identity — the monitor does not fire and the stale session is not detected (the proxy-only restart case).
 
 The mount is **proactive at the end of the domain startup and kept permanent**, whether or not a USB disk is connected (the sshfs client on the DomU mounts the remote `/media/usb` — the USB tree served by `sftp-server` — at the local `/media/usb`; `sys-usb`'s sandbox serves exactly this path, not the session root `/`). Product applications use `System.is_usb_mountpoint_ready()` / `System.on_usb_mountpoint_ready()` rather than the manager directly.
 
@@ -135,20 +145,41 @@ Diagram source: [`../../diagrams/lld-sftp-inputs.mmd`](../../diagrams/lld-sftp-i
 
 ## SFTP Channel Supervisor (ADR 0006)
 
-The `SysUsbController` runs a **channel supervisor thread** (`__channel_supervisor`)
-that periodically reconciles all tracked SFTP channels against the live Xenstore
-domid map.  Every 5 seconds it:
+The `SysUsbController` runs a **channel supervisor thread**
+(`__channel_supervisor`) that periodically reconciles all tracked SFTP channels
+against the live Xenstore domid map.  Every 5 seconds it:
 
-1. Checks that the cached domid for each channel matches the live domid in
-   Xenstore.
-2. If a channel has died (old domid gone), it restarts the channel with the
+1. If the direct_mount topology is still **unknown** (no definitive
+   `my_config` answer yet), it issues exactly **one** `my_config` query
+   (bounded wait, NFR-1) and skips the reconciliation for that tick. A
+   timeout keeps the topology unknown — it is **never** treated as "no
+   domains" — logs a warning and retries on the next tick. Once **known**
+   (possibly empty), the cached domain list is used for the rest of the
+   process life and the query is **never issued again** (NFR-3).
+2. Checks that the cached domid for each channel matches the live domid in
+   Xenstore (from the cached pairs — no topology query).
+3. If a channel has died (old domid gone), it restarts the channel with the
    current live domid.
-3. If a domain has a `direct_mount` entry but no channel yet, it starts one.
+4. If a domain has a `direct_mount` entry but no channel yet, it starts one.
+5. Once the topology is known, the channels have been started and every
+   channel passes the liveness verification (pidfiles + UNIX socket), it
+   publishes `READY` — a **known empty** topology publishes `READY`
+   immediately. This is what releases the component from `STARTING` when the
+   startup-time query timed out and the supervisor recovered the topology
+   (run 21).
 
-This self-heals the SFTP channels after a domain self-restart (issue #275):
-when `sys-usb` restarts itself, the supervisor detects the dead vchan server,
-resolves the new domid, and restarts the channel so that the direct USB mount
-feature recovers without manual intervention.
+This self-heals the **server side** of the SFTP channels after a domain
+self-restart (issue #275): when a **business domain** restarts, the supervisor
+detects the dead channel (old domid gone) and restarts it against the current
+live domid; when **`sys-usb` itself** restarts, the new controller instance
+re-runs its startup pass (one-shot `my_config` query, domid resolution,
+channel start, liveness check) and republishes `READY`.  The **client side**
+recovers through the `DirectMountManager` channel-identity monitor (see
+above): the restart deletes and recreates the channel node, the identity
+change kills the stale `sshfs` session group and the watchdog remounts
+against the new channel — run 21 showed the server side alone was not
+enough: the stale mount kept running on top of the recreated channel data
+until the `sshfs` process was killed by hand.
 
 ## Related
 

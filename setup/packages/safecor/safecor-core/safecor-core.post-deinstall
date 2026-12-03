@@ -22,4 +22,9 @@ cp /etc/inittab.orig /etc/inittab || true
 # Remove created files
 rm -f /boot/splash_*
 
+# Remove the orphan doas configuration of the vchan tunnels (left by an
+# older install; the current design grants XenStore access to the safecor
+# group instead — ADR 0006)
+rm -f /etc/doas.d/svc-vchan-tunnels.conf
+
 exit 0

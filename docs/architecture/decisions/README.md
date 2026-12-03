@@ -2,7 +2,7 @@
 
 > **Scope**: the registry of the decisions made on the Safecor architecture. One short document per decision.
 >
-> **Last updated**: 2026-11-25
+> **Last updated**: 2026-12-01
 
 ## Format
 
@@ -24,3 +24,4 @@ Entries are numbered in chronological order. A decision that is superseded keeps
 | [0004](0004-apkovl-directory-permissions.md) | Restore the `/etc` permissions on the DomU at boot | Accepted (v2) |
 | [0005](0005-remove-libvirt-from-dom0.md) | Remove libvirt from Dom0 | Proposed (issue #265) |
 | [0006](0006-domid-source-of-truth.md) | Demote domid cache from "source of truth" to self-healed convenience cache | Accepted (issue #275) |
+| [0007](0007-dom0-xenbus-grant.md) | Grant the `safecor` group read/write on Dom0's `/dev/xen/xenbus` (udev rule + initd fallback) and remove the orphaned doas conf | Implemented (issue #275, run 21 F1/F4) — pending hardware re-validation |

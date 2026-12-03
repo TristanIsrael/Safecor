@@ -14,6 +14,8 @@ import json
 import os
 import shlex
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -417,6 +419,17 @@ class TestMyConfigOneShot(unittest.TestCase):
         self.assertIsNone(self.controller._SysUsbController__my_config_result)
         self.assertFalse(self.controller._SysUsbController__my_config_event.is_set())
 
+    def test_on_mqtt_message_rejects_malformed_response(self):
+        # A malformed payload (a non-dict domain entry) must not raise in
+        # the MQTT callback: the response is not accepted, so the
+        # in-flight query times out and the topology stays unknown.
+        payload = {"domains": [42], "direct_mount_domains": ["app1"]}
+        self.controller._SysUsbController__on_mqtt_message(
+            f"{Topics.MY_CONFIG}/response", payload
+        )
+        self.assertIsNone(self.controller._SysUsbController__my_config_result)
+        self.assertFalse(self.controller._SysUsbController__my_config_event.is_set())
+
     def test_accept_my_config_response(self):
         full = {
             "domains": [
@@ -430,6 +443,18 @@ class TestMyConfigOneShot(unittest.TestCase):
         )
         self.assertFalse(
             self.controller._SysUsbController__accept_my_config_response(filtered)
+        )
+
+    def test_accept_my_config_response_malformed_not_accepted(self):
+        # A malformed payload (a non-dict domain entry) must not raise:
+        # it is not a definitive answer, the topology stays unknown.
+        malformed = {"domains": [42], "direct_mount_domains": ["app1"]}
+        self.assertFalse(
+            self.controller._SysUsbController__accept_my_config_response(malformed)
+        )
+        non_iterable = {"domains": "app1", "direct_mount_domains": []}
+        self.assertFalse(
+            self.controller._SysUsbController__accept_my_config_response(non_iterable)
         )
 
     def test_accept_my_config_response_with_direct_mount_domains(self):
@@ -508,6 +533,68 @@ class TestMyConfigOneShot(unittest.TestCase):
                 self.controller._SysUsbController__query_direct_mount_domains()
             )
 
+    def test_query_response_routed_from_another_thread(self):
+        # The response arrives on the MQTT callback thread while the query
+        # waits on the channel thread (the production handoff; the lock pins
+        # the shared fields to the in-flight query).
+        def publish(topic, payload):
+            def route():
+                time.sleep(0.05)  # the MQTT round-trip
+                self.controller._SysUsbController__on_mqtt_message(
+                    f"{Topics.MY_CONFIG}/response",
+                    {
+                        "domains": [
+                            {"name": "sys-usb", "direct_mount": False},
+                            {"name": "app1", "direct_mount": {"mode": "ro"}},
+                        ]
+                    },
+                )
+
+            threading.Thread(target=route, daemon=True).start()
+
+        self.mqtt_client.publish = mock.Mock(side_effect=publish)
+        result = self.controller._SysUsbController__query_direct_mount_domains()
+        self.assertEqual(result, [("app1", MountMode.RO)])
+
+    def test_query_lock_pins_in_flight_query(self):
+        # While a query is in flight, the shared fields are owned by it: a
+        # concurrent caller blocks on the lock instead of issuing a
+        # duplicate request.
+        lock = self.controller._SysUsbController__my_config_query_lock
+        in_flight = {"domains": [{"name": "app1", "direct_mount": {"mode": "rw"}}]}
+        started = threading.Event()
+
+        def second_query():
+            started.set()
+            self.controller._SysUsbController__query_direct_mount_domains()
+
+        with mock.patch.object(
+            self.controller._SysUsbController__my_config_event,
+            "wait",
+            return_value=True,
+        ):
+            lock.acquire()
+            try:
+                # The in-flight query owns the shared fields:
+                self.controller._SysUsbController__my_config_result = in_flight
+                thread = threading.Thread(target=second_query, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(2))
+                # Give the second query time to reach the lock, then check
+                # it is still blocked: no duplicate request was published.
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(self.mqtt_client.publish.called)
+                self.assertIs(
+                    self.controller._SysUsbController__my_config_result, in_flight
+                )
+            finally:
+                lock.release()
+            thread.join(5)
+            # Once released, the second query ran its own (single) request.
+            self.mqtt_client.publish.assert_called_once()
+
 
 class TestStartDirectMountChannels(unittest.TestCase):
     """The channel start pass (dedicated thread)."""
@@ -520,6 +607,11 @@ class TestStartDirectMountChannels(unittest.TestCase):
         )
 
     def test_query_failed_stays_starting(self):
+        """Timeout → STARTING, cache stays UNKNOWN (None), no query repeated.
+
+        The unknown state must not be conflated with a known empty topology:
+        the supervisor keeps retrying the query (reconciliation armed).
+        """
         with mock.patch.object(
             SysUsbController,
             "_SysUsbController__query_direct_mount_domains",
@@ -530,9 +622,11 @@ class TestStartDirectMountChannels(unittest.TestCase):
             self.controller._SysUsbController__direct_mount_state,
             ComponentState.STARTING,
         )
+        self.assertIsNone(self.controller._SysUsbController__direct_mount_pairs)
         self.controller._SysUsbController__run_channels_helper.assert_not_called()
 
     def test_zero_domains_ready(self):
+        """Known empty topology → READY immediately, cache is [] (not None)."""
         with mock.patch.object(
             SysUsbController,
             "_SysUsbController__query_direct_mount_domains",
@@ -543,6 +637,7 @@ class TestStartDirectMountChannels(unittest.TestCase):
             self.controller._SysUsbController__direct_mount_state,
             ComponentState.READY,
         )
+        self.assertEqual(self.controller._SysUsbController__direct_mount_pairs, [])
         self.controller._SysUsbController__run_channels_helper.assert_not_called()
 
     def test_missing_domid_skipped_still_ready(self):
@@ -1001,16 +1096,11 @@ class TestChannelSupervisor(unittest.TestCase):
 
     def test_update_cached_domids_reads_via_xenstore(self):
         """__update_cached_domids reads the Dom0 cache via XenStore()."""
-        with (
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("sys-usb", MountMode.RW)],
-            ),
-            mock.patch.object(suc, "XenStore") as xs,
-        ):
+        with mock.patch.object(suc, "XenStore") as xs:
             xs.return_value.read.return_value = "42"
-            self.controller._SysUsbController__update_cached_domids()
+            self.controller._SysUsbController__update_cached_domids(
+                [("sys-usb", MountMode.RW)]
+            )
         xs.return_value.read.assert_called_once_with("system", "domids/sys-usb")
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
@@ -1020,16 +1110,11 @@ class TestChannelSupervisor(unittest.TestCase):
     def test_update_cached_domids_ignores_none(self):
         """None domid → last known value kept, not deleted."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
-        with (
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("sys-usb", MountMode.RW)],
-            ),
-            mock.patch.object(suc, "XenStore") as xs,
-        ):
+        with mock.patch.object(suc, "XenStore") as xs:
             xs.return_value.read.return_value = None
-            self.controller._SysUsbController__update_cached_domids()
+            self.controller._SysUsbController__update_cached_domids(
+                [("sys-usb", MountMode.RW)]
+            )
         # Value unchanged.
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
@@ -1039,16 +1124,11 @@ class TestChannelSupervisor(unittest.TestCase):
     def test_update_cached_domids_updates_on_difference(self):
         """Different domid → updated in cache."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
-        with (
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("sys-usb", MountMode.RW)],
-            ),
-            mock.patch.object(suc, "XenStore") as xs,
-        ):
+        with mock.patch.object(suc, "XenStore") as xs:
             xs.return_value.read.return_value = "20"
-            self.controller._SysUsbController__update_cached_domids()
+            self.controller._SysUsbController__update_cached_domids(
+                [("sys-usb", MountMode.RW)]
+            )
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
             {"sys-usb": 20},
@@ -1057,32 +1137,21 @@ class TestChannelSupervisor(unittest.TestCase):
     def test_update_cached_domids_skips_unchanged(self):
         """Same domid → no write-back."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
-        with (
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("sys-usb", MountMode.RW)],
-            ),
-            mock.patch.object(suc, "XenStore") as xs,
-        ):
+        with mock.patch.object(suc, "XenStore") as xs:
             xs.return_value.read.return_value = "10"
-            self.controller._SysUsbController__update_cached_domids()
+            self.controller._SysUsbController__update_cached_domids(
+                [("sys-usb", MountMode.RW)]
+            )
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
             {"sys-usb": 10},
         )
 
     def test_update_cached_domids_no_domains(self):
-        """No direct_mount domains → nothing updated."""
-        with (
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[],
-            ),
-            mock.patch.object(suc, "XenStore"),
-        ):
-            self.controller._SysUsbController__update_cached_domids()
+        """No direct_mount domains → nothing updated, no query issued."""
+        with mock.patch.object(suc, "XenStore") as xs:
+            self.controller._SysUsbController__update_cached_domids([])
+        xs.return_value.read.assert_not_called()
         self.assertEqual(self.controller._SysUsbController__channels_domids, {})
 
     # --- __is_channel_alive -------------------------------------------
@@ -1133,7 +1202,11 @@ class TestChannelSupervisor(unittest.TestCase):
     # --- __reconcile_channels -----------------------------------------
 
     def test_reconcile_starts_missing_channel(self):
-        """Domain in cache but not in sftp_channels → channel started."""
+        """Domain in cache but not in sftp_channels → channel started.
+
+        The channel is alive with the cached domid (no re-pin, no restart):
+        only the missing-channel start branch must fire.
+        """
         self.controller._SysUsbController__channels_domids = {"app1": 10}
         self.controller._SysUsbController__sftp_channels = []
         with (
@@ -1144,6 +1217,11 @@ class TestChannelSupervisor(unittest.TestCase):
             ),
             mock.patch.object(
                 self.controller,
+                "_SysUsbController__get_channel_domid",
+                return_value=10,
+            ),
+            mock.patch.object(
+                self.controller,
                 "_SysUsbController__run_channels_helper",
                 return_value=True,
             ),
@@ -1151,14 +1229,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             self.assertIn("app1", self.controller._SysUsbController__sftp_channels)
             # Helper was called for the missing channel.
             call_list = (
@@ -1186,14 +1261,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             # Only one entry (no duplicate from append).
             self.assertEqual(self.controller._SysUsbController__sftp_channels, ["app1"])
             # Verify the call spec includes mode.
@@ -1230,20 +1302,19 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
             # Tick 1: healthy → no action.
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             count_after_1 = (
                 self.controller._SysUsbController__run_channels_helper.call_count
             )
             # Tick 2: healthy → no extra calls.
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             count_after_2 = (
                 self.controller._SysUsbController__run_channels_helper.call_count
             )
@@ -1252,18 +1323,22 @@ class TestChannelSupervisor(unittest.TestCase):
             self.assertEqual(self.controller._SysUsbController__sftp_channels, ["app1"])
 
     def test_reconcile_supervisor_order_update_before_reconcile(self):
-        """__update_cached_domids runs before __reconcile_channels."""
+        """update, reconcile and ready run in that order on a tick."""
         order = []
-        original_reconcile = self.controller._SysUsbController__reconcile_channels
+        # The topology is known (the startup query answered): no query is
+        # issued on the tick.
+        self.controller._SysUsbController__direct_mount_pairs = [("app1", MountMode.RW)]
 
-        def patched_update():
+        def patched_update(pairs):
             order.append("update")
-            # Stop the loop after first iteration by setting __can_run to False
+            # Stop the loop after the first tick.
             self.controller._SysUsbController__can_run = False
 
-        def patched_reconcile():
+        def patched_reconcile(pairs):
             order.append("reconcile")
-            original_reconcile()
+
+        def patched_ready(pairs):
+            order.append("ready")
 
         with (
             mock.patch.object(
@@ -1276,10 +1351,15 @@ class TestChannelSupervisor(unittest.TestCase):
                 "_SysUsbController__reconcile_channels",
                 side_effect=patched_reconcile,
             ),
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__check_direct_mount_ready",
+                side_effect=patched_ready,
+            ),
             mock.patch("time.sleep"),
         ):
             self.controller._SysUsbController__channel_supervisor()
-            self.assertEqual(order, ["update", "reconcile"])
+            self.assertEqual(order, ["update", "reconcile", "ready"])
 
     # --- __get_channel_domid --------------------------------------------
 
@@ -1346,14 +1426,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             # Exactly one call (re-pin), no append to sftp_channels
             self.assertEqual(
                 self.controller._SysUsbController__run_channels_helper.call_count, 1
@@ -1391,14 +1468,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             self.assertEqual(
                 self.controller._SysUsbController__run_channels_helper.call_count, 0
             )
@@ -1427,14 +1501,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             self.assertEqual(
                 self.controller._SysUsbController__run_channels_helper.call_count, 1
             )
@@ -1458,14 +1529,11 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RO)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RO)]
+            )
             call_spec = (
                 self.controller._SysUsbController__run_channels_helper.call_args_list[
                     0
@@ -1494,20 +1562,343 @@ class TestChannelSupervisor(unittest.TestCase):
                 self.controller,
                 "_SysUsbController__log_channel_event",
             ),
-            mock.patch.object(
-                self.controller,
-                "_SysUsbController__query_direct_mount_domains",
-                return_value=[("app1", MountMode.RW)],
-            ),
             mock.patch("os.path.exists", return_value=True),
         ):
-            self.controller._SysUsbController__reconcile_channels()
+            self.controller._SysUsbController__reconcile_channels(
+                [("app1", MountMode.RW)]
+            )
             call_spec = (
                 self.controller._SysUsbController__run_channels_helper.call_args_list[
                     0
                 ][0][0]
             )
             self.assertEqual(call_spec["mode"], "rw")
+
+
+class TestChannelSupervisorPairCache(unittest.TestCase):
+    """The supervisor tick over the pair cache (F2, issue #275).
+
+    The my_config query is one-shot (NFR-3): while the topology is unknown
+    (``__direct_mount_pairs is None``) the supervisor issues exactly one
+    query per tick; once a definitive answer is cached (possibly empty) it is
+    never queried again and every tick reconciles from the cache.
+    """
+
+    def setUp(self):
+        self.mqtt_client = mock.MagicMock()
+        self.controller = SysUsbController(self.mqtt_client)
+
+    def _mock_tick_steps(self):
+        """Mocks the tick steps (update, reconcile, ready) for counting."""
+        self.controller._SysUsbController__update_cached_domids = mock.Mock()
+        self.controller._SysUsbController__reconcile_channels = mock.Mock()
+        self.controller._SysUsbController__check_direct_mount_ready = mock.Mock()
+
+    def test_unknown_topology_one_query_per_tick(self):
+        """(a) While unknown: one my_config query per tick, never duplicated."""
+        self._mock_tick_steps()
+        with (
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__query_direct_mount_domains",
+                return_value=None,
+            ) as query,
+            mock.patch("time.sleep"),
+        ):
+            # Tick 1: timeout → warning, sleep, no reconciliation.
+            self.controller._SysUsbController__can_run = True
+            self._run_supervisor_ticks(1)
+            self.assertEqual(query.call_count, 1)
+            self.assertIsNone(self.controller._SysUsbController__direct_mount_pairs)
+            self.controller._SysUsbController__update_cached_domids.assert_not_called()
+            self.controller._SysUsbController__reconcile_channels.assert_not_called()
+
+    def test_query_returns_none_on_unparseable_answer(self):
+        """(m-1) The answer is accepted (sys-usb listed, every
+        direct_mount_domains covered) but cannot be parsed (a domain
+        entry without a "name"): the query returns None — the topology
+        stays unknown, no garbage pair leaks."""
+        payload = {
+            "domains": [
+                {"name": "sys-usb"},
+                {"direct_mount": {"mode": "ro"}},
+            ],
+            "direct_mount_domains": ["sys-usb"],
+        }
+
+        def publish(topic, arg):
+            self.controller._SysUsbController__on_mqtt_message(
+                f"{Topics.MY_CONFIG}/response", payload
+            )
+
+        self.mqtt_client.publish = mock.Mock(side_effect=publish)
+        with (
+            mock.patch.object(suc, "MY_CONFIG_QUERY_TIMEOUT", 0.05),
+            mock.patch.object(self.controller, "_SysUsbController__log_channel_event"),
+        ):
+            pairs = self.controller._SysUsbController__query_direct_mount_domains()
+        self.assertIsNone(pairs)
+        self.assertIsNone(self.controller._SysUsbController__direct_mount_pairs)
+
+    def test_malformed_answer_supervisor_retries(self):
+        """(m-1) Dom0 answers a malformed payload ("domains": [42]): the
+        response is not accepted, the query times out, the cache stays
+        unknown, the supervisor survives the malformed answer and
+        re-queries on the next tick — no READY with garbage."""
+        self._mock_tick_steps()
+        self.controller._SysUsbController__direct_mount_state = ComponentState.STARTING
+
+        def publish(topic, arg):
+            # Dom0 answers with a malformed topology (a non-dict domain
+            # entry): the acceptance check must not raise in the MQTT
+            # callback and must not accept the answer.
+            self.controller._SysUsbController__on_mqtt_message(
+                f"{Topics.MY_CONFIG}/response", {"domains": [42]}
+            )
+
+        self.mqtt_client.publish = mock.Mock(side_effect=publish)
+        with (
+            mock.patch.object(suc, "MY_CONFIG_QUERY_TIMEOUT", 0.05),
+            mock.patch.object(self.controller, "_SysUsbController__log_channel_event"),
+            mock.patch("time.sleep"),
+        ):
+            self._run_supervisor_ticks(3)
+
+        self.assertIsNone(self.controller._SysUsbController__direct_mount_pairs)
+        self.controller._SysUsbController__update_cached_domids.assert_not_called()
+        self.controller._SysUsbController__reconcile_channels.assert_not_called()
+        self.controller._SysUsbController__check_direct_mount_ready.assert_not_called()
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_state,
+            ComponentState.STARTING,
+        )
+        # One my_config request per tick (the supervisor retried).
+        requests = [
+            c
+            for c in self.mqtt_client.publish.call_args_list
+            if c.args and c.args[0] == f"{Topics.MY_CONFIG}/request"
+        ]
+        self.assertEqual(len(requests), 3)
+
+    def test_handoff_after_first_timeout_then_known(self):
+        """(a)/(b) Timeout, then answer: the answer is cached, never re-queried."""
+        self._mock_tick_steps()
+        answers = [None, [("app1", MountMode.RW)]]
+        with (
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__query_direct_mount_domains",
+                side_effect=answers,
+            ) as query,
+            mock.patch("time.sleep"),
+        ):
+            self._run_supervisor_ticks(3)
+            # Tick 1: None (timeout). Tick 2: the answer. Tick 3: cache only.
+            self.assertEqual(query.call_count, 2)
+            self.assertEqual(
+                self.controller._SysUsbController__direct_mount_pairs,
+                [("app1", MountMode.RW)],
+            )
+            # From tick 2 on, update + reconcile run on the cached pairs.
+            self.assertEqual(
+                self.controller._SysUsbController__update_cached_domids.call_count, 2
+            )
+            self.assertEqual(
+                self.controller._SysUsbController__reconcile_channels.call_count, 2
+            )
+            self.assertEqual(
+                self.controller._SysUsbController__update_cached_domids.call_args_list[
+                    0
+                ][0][0],
+                [("app1", MountMode.RW)],
+            )
+
+    def test_known_topology_never_queries(self):
+        """(b) Known topology (startup answered): zero queries on the ticks."""
+        self._mock_tick_steps()
+        self.controller._SysUsbController__direct_mount_pairs = [("app1", MountMode.RW)]
+        with (
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__query_direct_mount_domains",
+            ) as query,
+            mock.patch("time.sleep"),
+        ):
+            self._run_supervisor_ticks(3)
+            query.assert_not_called()
+            self.assertEqual(
+                self.controller._SysUsbController__update_cached_domids.call_count, 3
+            )
+            self.assertEqual(
+                self.controller._SysUsbController__reconcile_channels.call_count, 3
+            )
+            self.assertEqual(
+                self.controller._SysUsbController__check_direct_mount_ready.call_count,
+                3,
+            )
+
+    def test_ready_after_late_query_and_alive(self):
+        """(c) Startup query timed out; the supervisor recovers: READY once
+        the topology is known, the domids cached and the channel alive."""
+        self.controller._SysUsbController__direct_mount_state = ComponentState.STARTING
+        answers = iter([None, [("app1", MountMode.RW)]])
+        with mock.patch.object(
+            self.controller,
+            "_SysUsbController__query_direct_mount_domains",
+            side_effect=lambda: next(answers),
+        ):
+            # The real update/reconcile/ready: domid cached from the Dom0
+            # XenStore cache, the channel alive.
+            self.controller._SysUsbController__update_cached_domids = mock.Mock(
+                side_effect=lambda pairs: (
+                    self.controller._SysUsbController__channels_domids.update(
+                        {name: 10 for name, _ in pairs}
+                    )
+                )
+            )
+            self.controller._SysUsbController__reconcile_channels = mock.Mock()
+            with (
+                mock.patch.object(
+                    self.controller,
+                    "_SysUsbController__is_channel_alive",
+                    return_value=True,
+                ),
+                mock.patch.object(
+                    self.controller,
+                    "_SysUsbController__log_channel_event",
+                ),
+                mock.patch("time.sleep"),
+            ):
+                self._run_supervisor_ticks(2)
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_state,
+            ComponentState.READY,
+        )
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_pairs,
+            [("app1", MountMode.RW)],
+        )
+
+    def test_ready_not_published_until_channel_alive(self):
+        """(c) Known topology but the channel is not alive → still STARTING."""
+        self.controller._SysUsbController__direct_mount_pairs = [("app1", MountMode.RW)]
+        self.controller._SysUsbController__channels_domids = {"app1": 10}
+        with (
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__is_channel_alive",
+                return_value=False,
+            ),
+            mock.patch.object(self.controller, "_SysUsbController__log_channel_event"),
+        ):
+            self.controller._SysUsbController__check_direct_mount_ready(
+                [("app1", MountMode.RW)]
+            )
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_state,
+            ComponentState.STARTING,
+        )
+
+    def test_ready_with_known_empty_pairs(self):
+        """Known empty topology → READY immediately, zero channels."""
+        self.controller._SysUsbController__direct_mount_state = ComponentState.STARTING
+        with mock.patch.object(self.controller, "_SysUsbController__log_channel_event"):
+            self.controller._SysUsbController__check_direct_mount_ready([])
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_state,
+            ComponentState.READY,
+        )
+
+    def test_ready_guard_no_duplicate_transition(self):
+        """Already READY (startup verified) → the transition is idempotent."""
+        self.controller._SysUsbController__direct_mount_state = ComponentState.READY
+        with mock.patch.object(
+            self.controller, "_SysUsbController__set_direct_mount_state"
+        ) as set_state:
+            self.controller._SysUsbController__check_direct_mount_ready([])
+            self.controller._SysUsbController__check_direct_mount_ready(
+                [("app1", MountMode.RW)]
+            )
+        set_state.assert_not_called()
+
+    def test_supervisor_tick_uses_shared_fields_from_both_threads(self):
+        """(e) The response is intercepted on the MQTT thread and consumed by
+        the supervisor tick: the two threads share the same result/event."""
+        # The MQTT callback stores the answer while the supervisor's query is
+        # waiting (the in-flight query owns the fields through the lock).
+        payload = {
+            "domains": [
+                {"name": "sys-usb", "direct_mount": False},
+                {"name": "app1", "direct_mount": {"mode": "rw"}},
+            ]
+        }
+
+        def publish(topic, arg):
+            self.controller._SysUsbController__on_mqtt_message(
+                f"{Topics.MY_CONFIG}/response", payload
+            )
+
+        self.mqtt_client.publish = mock.Mock(side_effect=publish)
+        self.controller._SysUsbController__update_cached_domids = mock.Mock(
+            side_effect=lambda pairs: (
+                self.controller._SysUsbController__channels_domids.update(
+                    {name: 7 for name, _ in pairs}
+                )
+            )
+        )
+        self.controller._SysUsbController__reconcile_channels = mock.Mock()
+        with (
+            mock.patch.object(
+                self.controller,
+                "_SysUsbController__is_channel_alive",
+                return_value=True,
+            ),
+            mock.patch.object(self.controller, "_SysUsbController__log_channel_event"),
+            mock.patch("time.sleep"),
+        ):
+            self._run_supervisor_ticks(1)
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_pairs,
+            [("app1", MountMode.RW)],
+        )
+        self.assertEqual(
+            self.controller._SysUsbController__direct_mount_state,
+            ComponentState.READY,
+        )
+        # The tick consumed the intercepted answer, not a second request
+        # (the second publish is the component-state publication of the
+        # READY transition).
+        requests = [
+            c
+            for c in self.mqtt_client.publish.call_args_list
+            if c.args and c.args[0] == f"{Topics.MY_CONFIG}/request"
+        ]
+        self.assertEqual(len(requests), 1)
+
+    def _run_supervisor_ticks(self, n: int):
+        """Runs the supervisor thread and lets it complete *n* ticks.
+
+        Each iteration of the supervisor loop ends with a sleep; the patch
+        below counts the sleeps and stops the loop after *n* ticks.
+        """
+        done = threading.Event()
+        ticks = 0
+
+        def counting_sleep(seconds):
+            nonlocal ticks
+            ticks += 1
+            if ticks >= n:
+                self.controller._SysUsbController__can_run = False
+                done.set()
+
+        with mock.patch("time.sleep", side_effect=counting_sleep):
+            thread = threading.Thread(
+                target=self.controller._SysUsbController__channel_supervisor,
+                daemon=True,
+            )
+            thread.start()
+            self.assertTrue(done.wait(10))
+            thread.join(5)
 
 
 if __name__ == "__main__":

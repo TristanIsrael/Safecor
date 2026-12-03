@@ -79,6 +79,28 @@ class xs:
         with _lock:
             _watches[(path, token)] = True
 
+    def remove(self, txn: int, path: str) -> None:
+        """Deletes a node and its whole subtree (libxenstore ``xs_remove``).
+
+        Raises ``OSError`` when the node does not exist, like the binding.
+        Enqueues watch events for every watch attached to the deleted path
+        itself or to one of its ancestors (a watch on a directory fires
+        when a node under it is deleted; the watches of the deleted
+        subtree die with it, as in the real XenStore).
+        """
+
+        with _lock:
+            prefix = path.rstrip("/")
+            subtree = [k for k in _tree if k == prefix or k.startswith(prefix + "/")]
+            if not subtree:
+                raise OSError(f"node {path} does not exist")
+            for key in subtree:
+                del _tree[key]
+            for wpath, token in list(_watches):
+                wp = wpath.rstrip("/")
+                if wp == prefix or prefix.startswith(wp + "/"):
+                    _events.append((path, token))
+
     def read_watch(self):
         """Blocks (polling) until a watch event arrives, like the real
         binding.  The calling thread is a daemon in the library."""

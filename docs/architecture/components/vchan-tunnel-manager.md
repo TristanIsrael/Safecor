@@ -2,7 +2,7 @@
 
 > **Scope**: the `vchan-socket-proxy` servers on Dom0 that bridge every DomU's PV channels (msg, input, tty, sftp) to local UNIX sockets.
 >
-> **Last updated**: 2026-11-26
+> **Last updated**: 2026-12-01
 >
 > **Main artifacts**: `create-vchan-tunnels.py` (Dom0, discovery loop), the `vchan-socket-proxy` servers, `99-safecor.rules` (udev), the `safecor-vchan-tunnels` initd.
 
@@ -50,7 +50,28 @@ The servers run as `svc-vchan-tunnels`. Creating a vchan requires opening the Xe
 
 `safecor-core` therefore depends on `eudev` (started at boot), which applies `/etc/udev/rules.d/99-safecor.rules`: the `safecor` group gets read/write access to those nodes as soon as they are created, with no race between the module load and the permission setup (the rule also covers `uinput`). The service's initd loads the `xen_gntdev`/`xen_gntalloc`/`xen_evtchn` kernel modules and waits for the nodes to appear.
 
-The `XenStore` access needs **no `doas` grant**: `svc-vchan-tunnels` is in the `safecor` group (read/write on `/dev/xen/xenbus`), and `set-xenstore-permissions.sh` grants read/write on the whole `/local/domain/system` subtree to all domains (see [orchestrator.md](orchestrator.md) and follow-up #261).
+`XenStore` access needs **no `doas` grant**. The device node grant and the
+xenstore subtree ACLs are separate things, granted per side:
+
+- **Dom0** — `svc-vchan-tunnels` is in the `safecor` group, which gets
+  read/write on `/dev/xen/xenbus` from the `KERNEL=="xenbus"` udev rule in
+  `99-safecor.rules`; the service initd repeats the `chgrp`/`chmod` on the
+  node as a fallback. Run 21 (issue #275) found the node left `root:root` on
+  Saphir's Dom0 when the rule was missing — before that run, no Dom0-side
+  grant for `xenbus` existed at all (see ADR 0007).
+- **DomUs** — each domain's controller initd applies the same grant to its
+  own `/dev/xen/xenbus` (group `safecor` inside the domain).
+
+The xenstore **subtree** ACLs are granted by `set-xenstore-permissions.sh`
+(read/write on the whole `/local/domain/system` subtree to all domains — see
+[orchestrator.md](orchestrator.md) and follow-up #261).
+
+> **Known residual (Dom0)** — `xenstored` also listens for TCP connections on
+> `127.0.0.1:8118` (the Xen default). That loopback-only path to the Dom0
+> xenstore is not affected by — and not closed by — the device grant: run 21
+> showed the discovery loop (running as `svc-vchan-tunnels`) still reading
+> and writing xenstore while `/dev/xen/xenbus` was `root:root`, consistent
+> with libxenstore falling back to that listener.
 
 ## Robustness
 

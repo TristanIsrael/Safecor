@@ -9,7 +9,14 @@ whole process life and reacts to the bus events instead of polling:
 - the ``safecor_direct_mount`` component state (published by the sys-usb
   controller) triggers the mount (``READY``) or the unmount (``OFF``),
 - a watchdog thread blocked on the sshfs process catches its death and
-  remounts.
+  remounts,
+- a XenStore watch on the SFTP channel node detects a channel identity
+  change (sys-usb restart: the channel is deleted and recreated with a
+  new domid / ring ref / event channel) and kills the sshfs session so
+  the watchdog remounts against the new channel (issue #275). The watch
+  callback is flag-only (no XenStore read on the watch thread): the
+  worker re-reads the channel snapshot on its wake and decides (M-1:
+  one XenStore instance per thread).
 
 ``/media/usb`` is mounted proactively at the end of the domain startup and
 kept permanent, whether or not a USB disk is connected (the sshfs mount of
@@ -36,12 +43,82 @@ from . import (
     Logger,
     MountMode,
     MqttFactory,
+    SysLogger,
     System,
     Topics,
 )
 
+try:
+    from . import XenStore
+except ImportError:
+    XenStore = None
+    print("DirectMountManager cannot use XenStore")
+
 VCHAN_SFTP_SCRIPT_PATH = "/usr/local/bin/vchan-sftp"
 MY_CONFIG_QUERY_TIMEOUT = 10  # seconds
+
+# The XenStore token of the SFTP channel watch (one watch per instance).
+CHANNEL_WATCH_TOKEN = "direct-mount-sftp-channel"
+# Peer domain of the SFTP channel (the SFTP server of sys-usb).
+CHANNEL_PEER = "sys-usb"
+
+
+def channel_identity_action(
+    identity: tuple[int | None, str | None, str | None] | None, snapshot: dict
+) -> str:
+    """Decides the action for a change of the SFTP channel identity.
+
+    Pure function over the identity captured at mount time and the current
+    XenStore snapshot of the channel node — unit-testable without any I/O
+    (issue #275: a restarted sys-usb channel invalidates the live sshfs
+    session, which is pinned to the old ring).
+
+    The peer domid is the primary discriminator: when sys-usb restarts,
+    Dom0 restarts its SFTP channel against the new domid, and the channel
+    node is deleted and recreated. The ring ref / event channel
+    discriminate a channel recreation against the same domid (the Dom0
+    supervisor re-pin path).
+
+    Args:
+        identity: The identity of the live mount, as captured after a
+            successful mount: (peer domid, ring ref, event channel), with
+            ``None`` components for a value not readable at capture time.
+            ``None`` (not a tuple) means no identity was captured yet: the
+            mount is the reference and nothing can invalidate it.
+        snapshot: The current state of the channel node:
+            ``domid`` — the peer domid from the Dom0 cache (or None),
+            ``present`` — whether the sftp node has children,
+            ``ring`` / ``event`` — the channel's ring ref / event channel
+            (or None when absent), ``parent_present`` — whether the
+            per-domain vchan parent node still exists.
+
+    Returns:
+        ``"same"`` — the identity is unchanged (or no reference identity
+        yet): the mount stays. ``"wait"`` — the channel node is absent but
+        the peer domid is unchanged: transient (a live restart of the
+        channel), the mount may keep working, wait for the node to come
+        back. ``"kill"`` — the identity changed (new domid, or new ring
+        ref / event channel against a known domid): the sshfs session is
+        pinned to the old channel, kill its process group so the watchdog
+        remounts against the new channel.
+    """
+    if identity is None:
+        return "same"
+    captured_domid, captured_ring, captured_event = identity
+    domid = snapshot.get("domid")
+    present = snapshot.get("present", False)
+    ring = snapshot.get("ring")
+    event = snapshot.get("event")
+
+    # The peer domid is the primary discriminator.
+    if domid is not None and captured_domid is not None and domid != captured_domid:
+        return "kill"
+    if present:
+        if (ring, event) != (captured_ring, captured_event):
+            return "kill"
+        return "same"
+    # Channel node absent with an unchanged domid: transient, wait.
+    return "wait"
 
 
 class DirectMountManager:
@@ -76,6 +153,23 @@ class DirectMountManager:
         self.__disabled = False
         self.__running = False
         self.__requery_done = False
+
+        # SFTP channel identity monitoring (issue #275): the channel node
+        # /local/domain/system/vchan/<self>/sftp is deleted and recreated
+        # (new domid / ring ref / event channel) when sys-usb restarts,
+        # which invalidates the live sshfs session. The identity captured
+        # after a successful mount is the reference: on a change the
+        # sshfs process group is killed and the watchdog remounts.
+        self.__channel_identity: tuple[int | None, str | None, str | None] | None = None
+        self.__identity_change_requested = False
+        self.__channel_monitor_active = False
+        # M-1: one XenStore instance per thread — self.__xs is only read
+        # from the worker thread; self.__xs_monitor runs the watch (and
+        # its flag-only callback) on the dedicated reader thread and is
+        # never re-read by the worker after the reader thread started
+        # (stop() is flag-only, see _xenstore.py).
+        self.__xs: "XenStore | None" = None
+        self.__xs_monitor: "XenStore | None" = None
 
         self.__api = Api()
         self.__components = ComponentsHelper()
@@ -127,6 +221,7 @@ class DirectMountManager:
     def stop(self) -> None:
         """Unmounts and cleans up the direct mount."""
         self.__running = False
+        self.__stop_channel_monitor()
         self.__unmount_mount()
         self.__log("info", "unmounted")
 
@@ -276,6 +371,16 @@ class DirectMountManager:
             self.__work_event.wait(timeout=1.0)
             self.__work_event.clear()
             try:
+                if self.__identity_change_requested:
+                    # The SFTP channel changed (sys-usb restart, issue
+                    # #275): the worker re-reads the channel snapshot and
+                    # kills the sshfs session when the identity changed;
+                    # the watchdog (blocked on the sshfs process) drives
+                    # the remount against the new channel on its next
+                    # wake.
+                    self.__handle_identity_change()
+                    continue
+                self.__ensure_channel_monitor()
                 self.__do_work()
             except Exception as e:
                 self.__log("error", f"the direct mount worker failed: {e}")
@@ -314,6 +419,7 @@ class DirectMountManager:
                     f"{Constants.USB_MOUNT_POINT} mounted "
                     f"(mode={self.__mount_mode.value})",
                 )
+                self.__capture_channel_identity()
                 self.__start_watchdog()
 
     def __start_watchdog(self) -> None:
@@ -334,6 +440,261 @@ class DirectMountManager:
         self.__log("warning", "the sshfs process terminated, remounting")
         self.__mounted = False
         self.__work_event.set()
+
+    ####
+    # SFTP channel identity monitoring (issue #275)
+    #
+    def __ensure_channel_monitor(self) -> None:
+        """Registers (or re-registers) the XenStore watch of the SFTP channel.
+
+        Deferred registration (issue #275): at mount time the channel node
+        may not exist yet, and the XenStore class drops a watch whose
+        parent node is missing — so this check runs on every worker wake
+        (1 s period) until the registration succeeds. The watch runs on a
+        dedicated XenStore instance (M-1: one instance per thread — the
+        worker never re-reads it after the reader thread started); when
+        the parent node vanishes while a watch is active the class may
+        have dropped the watch: the instance is discarded and a fresh one
+        is registered on the next wake. Only active while the mount is
+        alive: only a live mount has an identity to protect.
+        """
+        if XenStore is None or not self.__mounted:
+            return
+        if self.__xs is None:
+            try:
+                self.__xs = XenStore()
+            except Exception:
+                return
+        own = System.domain_name()
+        parent = f"/local/domain/system/vchan/{own}"
+        try:
+            parent_present = self.__xs.read_path(parent) is not None
+        except Exception:
+            # XenStore is not available at this moment: keep the mount,
+            # retry on the next wake.
+            return
+        try:
+            if not self.__channel_monitor_active:
+                if not parent_present or "sftp" not in self.__xs.read_children(parent):
+                    # The channel node (or its parent) is not there yet
+                    # (sys-usb not up, or its channel being recreated):
+                    # retry on the next wake — a watch on a missing
+                    # subtree is dropped.
+                    return
+                if self.__xs_monitor is not None:
+                    # A stale monitor instance (a previous registration
+                    # failed, or the callback safety net reset the
+                    # monitor): discard it so the re-registration starts
+                    # a fresh instance and reader thread (M-1).
+                    self.__discard_channel_monitor()
+                self.__xs_monitor = XenStore()
+                self.__xs_monitor.monitor(
+                    "system",
+                    f"vchan/{own}/sftp",
+                    CHANNEL_WATCH_TOKEN,
+                    self.__on_channel_event,
+                )
+                self.__channel_monitor_active = True
+            elif not parent_present:
+                # The watched parent node is gone: the class may have
+                # dropped the watch — discard the monitor instance and
+                # re-register a fresh one on the next wake.
+                self.__discard_channel_monitor()
+                return
+        except Exception:
+            # The registration failed (a transient XenStore error, or a
+            # half-started monitor instance): discard the monitor
+            # instance so the next wake starts fresh, and keep the mount
+            # — the registration is retried on the next wake.
+            self.__discard_channel_monitor()
+            return
+        if self.__channel_identity is None:
+            self.__capture_channel_identity()
+
+    def __discard_channel_monitor(self) -> None:
+        """Discards the XenStore instance running the channel watch.
+
+        Runs on the worker thread when the monitor must be re-registered
+        (the watched parent node vanished, a registration failed, or the
+        callback safety net reset it — M-1): ``stop()`` is flag-only (no
+        XenStore read on the caller thread) so it is safe to call while
+        the reader thread may still be winding down. The instance is not
+        re-used: the next registration starts a fresh instance and a
+        fresh reader thread.
+        """
+        if self.__xs_monitor is not None:
+            try:
+                self.__xs_monitor.stop()
+            except Exception:
+                pass
+            self.__xs_monitor = None
+        self.__channel_monitor_active = False
+
+    def __on_channel_event(self, value: str | None) -> None:
+        """XenStore watch callback of the SFTP channel node.
+
+        Runs in the XenStore watch reader thread: keep it short (NFR-1)
+        and flag-only (M-1: no XenStore read on the watch thread) — the
+        worker re-reads the channel snapshot on its wake and decides with
+        the pure ``channel_identity_action``. ``value`` is ignored: the
+        snapshot re-read on the worker is authoritative (the event may be
+        a sibling change with an unchanged value).
+        """
+        try:
+            self.__identity_change_requested = True
+            self.__work_event.set()
+        except Exception:
+            # Safety net (m-2): the callback must never kill the reader
+            # thread. Disable the monitor so the worker re-registers a
+            # fresh instance on its next wake.
+            self.__channel_monitor_active = False
+            SysLogger("DirectMountManager").warning(
+                "the SFTP channel watch callback failed, the monitor is disabled"
+            )
+
+    def __handle_identity_change(self) -> None:
+        """Re-reads the SFTP channel snapshot after a change notification.
+
+        Runs on the worker thread (M-1: the watch callback only sets the
+        flag, no XenStore read on the watch thread). The decision uses
+        the pure ``channel_identity_action`` over the identity captured
+        at mount time and the fresh snapshot; only a ``"kill"`` takes
+        down the sshfs session — the watchdog remounts it against the new
+        channel.
+        """
+        self.__identity_change_requested = False
+        if not self.__mounted or self.__channel_identity is None or self.__xs is None:
+            return
+        snapshot = self.__read_channel_snapshot()
+        if snapshot is None:
+            return
+        if channel_identity_action(self.__channel_identity, snapshot) == "kill":
+            self.__kill_sshfs_for_identity_change()
+
+    def __read_channel_snapshot(self) -> dict | None:
+        """The current state of the SFTP channel node (worker thread).
+
+        ``None`` when the read fails (a transient XenStore error): the
+        mount keeps, the next event (or the periodic wake) retries.
+        """
+        if self.__xs is None:
+            return None
+        own = System.domain_name()
+        sftp = f"/local/domain/system/vchan/{own}/sftp"
+        parent = f"/local/domain/system/vchan/{own}"
+        try:
+            return {
+                "domid": self.__read_peer_domid(),
+                "present": bool(self.__xs.read_children(sftp)),
+                "ring": self.__xs.read_path(f"{sftp}/ring-ref"),
+                "event": self.__xs.read_path(f"{sftp}/event-channel"),
+                "parent_present": bool(self.__xs.read_children(parent)),
+            }
+        except Exception:
+            return None
+
+    def __read_peer_domid(self) -> int | None:
+        """The peer (sys-usb) domid from the Dom0 convenience cache.
+
+        ``None`` when XenStore is unavailable or the cache entry is absent
+        (the domain may be mid-restart).
+        """
+        if self.__xs is None:
+            return None
+        try:
+            raw = self.__xs.read("system", f"domids/{CHANNEL_PEER}")
+        except Exception:
+            return None
+        if raw:
+            try:
+                return int(raw.strip())
+            except ValueError:
+                return None
+        return None
+
+    def __capture_channel_identity(self) -> None:
+        """Captures the SFTP channel identity of the live mount.
+
+        The identity (peer domid, ring ref, event channel) is the
+        reference for the change detection (``channel_identity_action``).
+        A capture failure (the node is not there yet, XenStore error)
+        keeps the previous identity — conservative: no kill on a
+        transient read error — and ``__ensure_channel_monitor`` retries
+        until the first identity is captured.
+        """
+        if self.__xs is None:
+            return
+        own = System.domain_name()
+        sftp = f"/local/domain/system/vchan/{own}/sftp"
+        try:
+            ring = self.__xs.read_path(f"{sftp}/ring-ref")
+            event = self.__xs.read_path(f"{sftp}/event-channel")
+        except Exception:
+            return
+        if ring is None or event is None:
+            return
+        self.__channel_identity = (self.__read_peer_domid(), ring, event)
+
+    def __kill_sshfs_for_identity_change(self) -> None:
+        """Kills the sshfs session group after a channel identity change.
+
+        The sshfs process was started in its own session
+        (``start_new_session=True``): a SIGTERM to the whole process group
+        (bounded wait, then SIGKILL) takes down sshfs and the
+        vchan-socket-proxy child with it — the session is pinned to the
+        old channel, so an in-place reconnect is impossible. The mount is
+        unmounted and cleared: the watchdog (blocked on the sshfs process)
+        and/or the next worker wake remount it against the new channel.
+        """
+        proc = self.__sshfs_process
+        if proc is not None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass  # Already gone: proceed to the unmount cleanup.
+            else:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self.__log(
+                            "error",
+                            "the sshfs session group did not die after "
+                            "SIGKILL, unmounting anyway",
+                        )
+        self.__sshfs_process = None
+        self.__unmount()
+        self.__mounted = False
+        self.__log(
+            "warning",
+            "sshfs session killed after a channel identity change, remounting",
+        )
+
+    def __stop_channel_monitor(self) -> None:
+        """Stops the XenStore connections of the channel monitoring
+        (best-effort).
+
+        Runs from the worker thread (the disabled-domain path) or the main
+        thread (the signal handler): ``stop()`` is flag-only (no XenStore
+        read on the caller thread) so it is safe while the monitor reader
+        thread may still be running (M-1).
+        """
+        self.__channel_monitor_active = False
+        self.__identity_change_requested = False
+        for xs in (self.__xs, self.__xs_monitor):
+            if xs is not None:
+                try:
+                    xs.stop()
+                except Exception:
+                    pass
+        self.__xs = None
+        self.__xs_monitor = None
 
     ####
     # Mount mechanics
@@ -404,6 +765,10 @@ class DirectMountManager:
             return False
 
         try:
+            # start_new_session: sshfs and its vchan-socket-proxy child run
+            # in their own session (process group), so a channel identity
+            # change can kill the whole session tree at once (see
+            # __kill_sshfs_for_identity_change, issue #275).
             self.__sshfs_process = subprocess.Popen(
                 [
                     "sshfs",
@@ -415,6 +780,7 @@ class DirectMountManager:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
         except (OSError, FileNotFoundError) as e:
             self.__log("warning", f"sshfs failed to start: {e}")

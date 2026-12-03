@@ -20,6 +20,12 @@
 Ce dépôt est soumis à une licence restrictive.  
 Vous **n’êtes pas autorisé à forker, copier, modifier ou réutiliser** ce code sous quelque forme que ce soit, y compris via les fonctionnalités GitHub, **sans l’autorisation écrite explicite** de l’auteur.
 
+## ✨ Fonctionnalités actuelles
+
+- **Safecor v2** : tous les canaux DomU→Dom0 passent par des canaux PV (vchan) au lieu de canaux sériels.
+- **Montage USB direct** : un DomU avec une configuration `direct_mount` dans sa topologie monte le stockage USB de `sys-usb` sur `/media/usb` via un canal SFTP sur vchan.
+- Les montages USB directs se rétablissent désormais automatiquement après un redémarrage de `sys-usb` (les sessions SFTP sont rétablies sur les nouveaux canaux, sans action manuelle).
+
 ## 📚 Documentation
 
 Les nouveaux utilisateurs doivent commencer par la [documentation sur l’architecture](https://github.com/TristanIsrael/Safecor/wiki/Architecture) et la [stratégie de sécurité](https://github.com/TristanIsrael/Safecor/wiki/Security).

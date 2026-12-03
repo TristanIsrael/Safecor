@@ -52,6 +52,10 @@ addgroup svc-orchestrator xenstore
 addgroup svc-vchan-tunnels xenstore
 
 logger -t "Safecor/core-post-install" "Settings permissions on system files"
+# Remove the orphan doas configuration left by an older install (the vchan
+# tunnel manager no longer uses doas: the XenStore class and the per-domain
+# XenStore grants — ADR 0006). Runs on fresh install and on upgrade.
+rm -f /etc/doas.d/svc-vchan-tunnels.conf
 mkdir -p /var/log/safecor
 chown -R nobody:safecor /var/log/safecor
 chmod 770 /var/log/safecor
