@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+# Start/stop the RestartMonitor process in a DomU.
+#
+# The monitor watches the local bus for non-forced restart_domain requests
+# targeting this domain and reboots it (issue #278). It is the platform
+# guarantee that every business domain is self-restartable.
+#
+# Copyright (c) 2024-2026, Tristan Israël
+# Safecor Licence — see python/lib/LICENCE.md
+
+name="restart-monitor"
+pidfile="/var/run/safecor-restart-monitor.pid"
+
+depend() {
+    after setup-vchan
+}
+
+start() {
+    ebegin "Starting restart monitor"
+
+    start-stop-daemon --start --make-pidfile \
+        --exec /usr/bin/python3 \
+        --pidfile "$pidfile" \
+        --background \
+        --user svc-restart-monitor \
+        -- /usr/lib/safecor/bin/start-restart-monitor.py
+
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping restart monitor"
+    start-stop-daemon --stop --pidfile "$pidfile" --signal TERM
+    eend 0
+}

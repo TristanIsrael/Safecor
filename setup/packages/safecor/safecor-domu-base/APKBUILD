@@ -12,7 +12,7 @@ pkgdesc="Safecor - Base package for business domain"
 url="https://www.alefbet.net/"
 arch="all"
 license="MIT"
-depends="openrc shadow sshfs fuse3 xen mosquitto socat"
+depends="openrc shadow sshfs fuse3 xen mosquitto socat doas"
 makedepends=""
 builddir="$srcdir/$pkgname-$pkgver"
 checkdepends=""
@@ -27,9 +27,13 @@ package() {
     echo "$pkgname" >> "$pkgdir"/usr/lib/safecor/etc/installed
     mkdir -p "$pkgdir"/usr/lib/safecor/bin
     mkdir -p "$pkgdir"/etc/init.d
+    mkdir -p "$pkgdir"/etc/doas.d
     install -m 755 scripts/setup-direct-mount.sh "$pkgdir"/usr/lib/safecor/bin/setup-direct-mount.sh
     install -m 755 scripts/start-direct-mount.py "$pkgdir"/usr/lib/safecor/bin/start-direct-mount.py
     install -m 755 scripts/setup-vchan.sh "$pkgdir"/usr/lib/safecor/bin/setup-vchan.sh
+    install -m 755 scripts/start-restart-monitor.py "$pkgdir"/usr/lib/safecor/bin/start-restart-monitor.py
     install -m 755 init/direct-mount.initd "$pkgdir"/etc/init.d/direct-mount
     install -m 755 init/setup-vchan.initd "$pkgdir"/etc/init.d/setup-vchan
+    install -m 755 init/restart-monitor.initd "$pkgdir"/etc/init.d/restart-monitor
+    install -m 644 doas-svc-restart-monitor.conf "$pkgdir"/etc/doas.d/doas-svc-restart-monitor.conf
 }
