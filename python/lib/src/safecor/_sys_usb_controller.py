@@ -600,7 +600,6 @@ class SysUsbController:
         self.mqtt_client.subscribe(f"{Topics.DISCOVER_COMPONENTS}/request")
         self.mqtt_client.subscribe(f"{Topics.PING}/request")
         self.mqtt_client.subscribe(f"{Topics.SYS_USB_CLEAR_QUEUES}/request")
-        self.mqtt_client.subscribe(f"{Topics.RESTART_DOMAIN}/request")
         # Response of the one-shot my_config query (see
         # __query_direct_mount_domains): intercepted in __on_mqtt_message
         self.mqtt_client.subscribe(f"{Topics.MY_CONFIG}/response")
@@ -709,8 +708,6 @@ class SysUsbController:
             self.__handle_mount_file(payload)
         elif topic == Topics.UNMOUNT:
             self.__handle_unmount(payload)
-        elif topic == Topics.RESTART_DOMAIN:
-            self.__handle_restart(payload)
 
     def __handle_list_disks(self, topic: str) -> None:
         Logger().debug("Disks list requested")
@@ -995,23 +992,6 @@ class SysUsbController:
         )
 
         self.mqtt_client.publish(f"{Topics.PING}/response", payload)
-
-    def __handle_restart(self, payload):
-        if not MqttHelper.check_payload(payload, ["domain_name"]):
-            Logger().error(
-                f"The command {Topics.RESTART_DOMAIN} misses argument(s)", "sys-usb"
-            )
-            return
-
-        domain_name = payload.get("domain_name", "")
-
-        if domain_name == "sys-usb":
-            # Publish the components OFF and stop the SFTP channels before
-            # the reboot, so the direct mount managers unmount
-            self.__shutdown_direct_mount()
-
-            cmd = ["/usr/bin/doas", "/sbin/reboot"]
-            subprocess.run(cmd, check=False)
 
     ####
     # Direct USB mount (SFTP channels)

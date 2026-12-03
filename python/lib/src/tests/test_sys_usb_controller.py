@@ -785,60 +785,11 @@ class TestChannelsHelper(unittest.TestCase):
 
 
 class TestShutdown(unittest.TestCase):
-    """The OFF state on restart and stop (best-effort channel stop)."""
+    """The OFF state on stop (best-effort channel stop)."""
 
     def setUp(self):
         self.mqtt_client = mock.MagicMock()
         self.controller = SysUsbController(self.mqtt_client)
-
-    def test_handle_restart_sys_usb(self):
-        self.controller._SysUsbController__sftp_channels = ["app1"]
-        with (
-            mock.patch.object(
-                SysUsbController,
-                "_SysUsbController__stop_direct_mount_channels",
-            ) as stop_channels,
-            mock.patch(
-                "safecor._sys_usb_controller.subprocess.run",
-                return_value=mock.Mock(returncode=0),
-            ) as run,
-        ):
-            self.controller._SysUsbController__handle_restart(
-                {"domain_name": "sys-usb"}
-            )
-        # All the components are published OFF, before the reboot
-        states = {
-            comp["id"]: comp["state"]
-            for comp in self.mqtt_client.publish.call_args.args[1]["components"]
-        }
-        self.assertEqual(states[Constants.SAFECOR_DISK_CONTROLLER], "off")
-        self.assertEqual(states[Constants.SAFECOR_INPUT_CONTROLLER], "off")
-        self.assertEqual(states[Constants.SAFECOR_DIRECT_MOUNT], "off")
-        self.assertEqual(
-            self.controller._SysUsbController__controller_state,
-            ComponentState.OFF,
-        )
-        self.assertEqual(
-            self.controller._SysUsbController__direct_mount_state,
-            ComponentState.OFF,
-        )
-        stop_channels.assert_called_once()
-        self.assertTrue(
-            any(
-                call.args[0] == ["/usr/bin/doas", "/sbin/reboot"]
-                for call in run.call_args_list
-            )
-        )
-
-    def test_handle_restart_other_domain_noop(self):
-        with mock.patch("safecor._sys_usb_controller.subprocess.run") as run:
-            self.controller._SysUsbController__handle_restart({"domain_name": "app1"})
-        self.assertEqual(
-            self.controller._SysUsbController__direct_mount_state,
-            ComponentState.STARTING,
-        )
-        run.assert_not_called()
-        self.mqtt_client.publish.assert_not_called()
 
     def test_stop(self):
         self.controller._SysUsbController__sftp_channels = ["app1"]
