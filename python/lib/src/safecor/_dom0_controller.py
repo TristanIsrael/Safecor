@@ -30,7 +30,6 @@ from . import (
     Topics,
     topology,
 )
-from ._topology import DomainType
 
 try:
     from . import XcbController
@@ -55,7 +54,10 @@ class Dom0Controller:
         - Delete a file in the repository (:attr:`Topics.DELETE_FILE`).
         - Calculate a file footprint (:attr:`Topics.FILE_FOOTPRINT`).
         - Shut the system down (:attr:`Topics.SHUTDOWN`).
-        - Restart a Domain (:attr:`Topics.RESTART_DOMAIN`). **The Dom0 cannot be restarted**.
+        - Restart a Domain (:attr:`Topics.RESTART_DOMAIN`). Dom0 only handles the
+          **forced** restart: a non-forced restart is delegated to the target
+          Domain itself, which answers the requester before rebooting.
+          **The Dom0 cannot be restarted**.
         - Get the system information (:attr:`Topics.SYSTEM_INFO`).
         - Get the energy state (:attr:`Topics.ENERGY_STATE`).
         - Discover the components of the system (:attr:`Topics.DISCOVER_COMPONENTS`).
@@ -255,7 +257,20 @@ class Dom0Controller:
         domain_name = payload.get("domain_name", "")
         forced = payload.get("forced", False)
 
-        # Determine the domain's type from the topology.
+        # Contract (#278): every domain is self-restartable, so a
+        # non-forced restart is delegated to the target domain itself — the
+        # request is mirrored by the bus to its local broker, and the domain
+        # answers the requester before rebooting. Dom0 stays silent on this
+        # path (no response, no reboot).
+        if not forced:
+            Logger().info(
+                f"Non-forced restart of {domain_name}: delegated to the "
+                f"target domain (self-restart)"
+            )
+            return
+
+        # forced=True → Dom0 takes over the reboot (any domain, escape hatch
+        # when the target domain is hung and cannot self-restart).
         domain = topology.domain(domain_name)
 
         if domain is None:
@@ -266,34 +281,7 @@ class Dom0Controller:
             self.mqtt_client.publish(f"{Topics.RESTART_DOMAIN}/response", response)
             return
 
-        # forced=True takes precedence for any domain: Dom0 reboots even CORE
-        # domains (escape hatch when a core domain is hung and cannot self-restart).
-        if forced:
-            self.__reboot_domain(domain_name)
-            return
-
-        is_core = domain.domain_type == DomainType.CORE
-
-        if is_core:
-            # CORE + non-forced → self-restart: Dom0 accepts and the domain
-            # restarts itself (e.g. sys-usb runs __handle_restart → publishes
-            # components OFF → stops SFTP channels → reboots).
-            Logger().info(
-                f"Accepted non-forced restart of core domain {domain_name} "
-                f"(self-restart)"
-            )
-            response = ResponseFactory.create_response_restart_domain(
-                domain_name, True, ""
-            )
-            self.mqtt_client.publish(f"{Topics.RESTART_DOMAIN}/response", response)
-            return
-
-        # BUSINESS + non-forced → refused.
-        Logger().warn(f"Refusing non-forced restart of business domain {domain_name}")
-        response = ResponseFactory.create_response_restart_domain(
-            domain_name, False, f"Domain {domain_name} is not self-restartable"
-        )
-        self.mqtt_client.publish(f"{Topics.RESTART_DOMAIN}/response", response)
+        self.__reboot_domain(domain_name)
 
     def __handle_gui_ready(self, payload: dict):
         # When GUI is ready we hide the splash screen

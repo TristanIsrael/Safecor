@@ -132,8 +132,17 @@ class TestDom0Controller(unittest.TestCase):
         self.mqtt.publish.assert_not_called()
 
     def test_handle_restart_domain_not_found(self):
+        """Non-forced, unknown domain → Dom0 stays silent (no one can answer)."""
         self.topology.domain.return_value = None
         self.ctrl._Dom0Controller__handle_restart_domain({"domain_name": "unknown"})
+        self.mqtt.publish.assert_not_called()
+
+    def test_handle_restart_domain_forced_not_found(self):
+        """Forced, unknown domain → Dom0 refuses."""
+        self.topology.domain.return_value = None
+        self.ctrl._Dom0Controller__handle_restart_domain(
+            {"domain_name": "unknown", "forced": True}
+        )
         self.mqtt.publish.assert_called_once_with(
             f"{Topics.RESTART_DOMAIN}/response",
             {
@@ -144,20 +153,21 @@ class TestDom0Controller(unittest.TestCase):
         )
 
     def test_handle_restart_domain_core_not_forced(self):
-        """CORE domain with forced=False → self-restart accepted, no Dom0 reboot."""
+        """CORE domain with forced=False → Dom0 stays silent (self-restart).
+
+        The target domain itself answers the requester and reboots; Dom0
+        neither reboots the domain nor publishes a response.
+        """
         from safecor._topology import DomainType
 
         core_domain = mock.MagicMock()
         core_domain.domain_type = DomainType.CORE
         self.topology.domain.return_value = core_domain
-        self.subprocess.run.return_value.returncode = 0
         self.ctrl._Dom0Controller__handle_restart_domain(
             {"domain_name": "sys-usb", "forced": False}
         )
-        self.mqtt.publish.assert_called_once_with(
-            f"{Topics.RESTART_DOMAIN}/response",
-            {"domain_name": "sys-usb", "state": "accepted", "reason": ""},
-        )
+        self.mqtt.publish.assert_not_called()
+        self.subprocess.run.assert_not_called()
 
     def test_handle_restart_domain_core_forced(self):
         """CORE domain with forced=True → Dom0 reboot (not self-restart).
@@ -181,7 +191,12 @@ class TestDom0Controller(unittest.TestCase):
         )
 
     def test_handle_restart_domain_business_not_forced(self):
-        """Business domain should be refused when not forced."""
+        """Business domain with forced=False → Dom0 stays silent.
+
+        Every domain is self-restartable: the target domain answers the
+        requester and reboots itself. Dom0 does not intervene (no response,
+        no reboot) — see issue #278.
+        """
         from safecor._topology import DomainType
 
         business_domain = mock.MagicMock()
@@ -190,14 +205,8 @@ class TestDom0Controller(unittest.TestCase):
         self.ctrl._Dom0Controller__handle_restart_domain(
             {"domain_name": "myapp", "forced": False}
         )
-        self.mqtt.publish.assert_called_once_with(
-            f"{Topics.RESTART_DOMAIN}/response",
-            {
-                "domain_name": "myapp",
-                "state": "refused",
-                "reason": "Domain myapp is not self-restartable",
-            },
-        )
+        self.mqtt.publish.assert_not_called()
+        self.subprocess.run.assert_not_called()
 
     def test_handle_restart_domain_business_forced(self):
         """Business domain should be restarted when forced=True."""
