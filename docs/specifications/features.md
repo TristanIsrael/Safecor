@@ -75,7 +75,7 @@ The shared staging area (`__repository__`, `/usr/lib/safecor/storage` on Dom0).
 |---|----------|-----------|-------|-------|--------------------|-------------|----------|
 | W1 | System information | `request_system_info()` | `system/info` | req/resp | resp: `core{version,debug_on}`, `system{os,machine{arch,cpu,memory,load},boot_time,uuid,storage}` | Dom0 | ✅ (delegates to the faked `System`) |
 | W2 | Shutdown | `shutdown()` | `workflow/shutdown` | cmd/resp | resp: `state` (accepted/refused), `reason`; then `poweroff` | Dom0 | ⚠️ (records + responds accepted; no real poweroff) |
-| W3 | Restart a domain | `restart_domain(domain_name)` | `workflow/restart_domain` | cmd/resp | req: `domain_name`[, `forced`]; resp: `domain_name`, `state`, `reason`; then `reboot-domain.sh` | Dom0 | ⚠️ (records + responds accepted; no real restart) |
+| W3 | Restart a domain | `restart_domain(domain_name, forced=False)` | `workflow/restart_domain` | cmd/resp | req: `domain_name`[, `forced`]; non-forced: the target domain responds `accepted` and self-reboots; forced: Dom0 responds `accepted` and runs `reboot-domain.sh` | Target domain (non-forced) / Dom0 (forced) | ⚠️ (records + responds accepted; no real restart) |
 | W4 | GUI ready (hide splash) | `notify_gui_ready()` | `workflow/gui_ready` | notif | — ; Dom0 kills the splash (`feh`) | Dom0 | ⚠️ (responds accepted; no real splash kill) |
 | W5 | Switch GUI focus | `switch_gui(domain_name)` | `gui/switch` | cmd | req: `domain`; Dom0 `XcbController` hides current + shows target | Dom0 | ⚠️ (responds accepted; no real X11 switch) |
 | W6 | Monitor domains (start/stop) | — | `monitoring` | req/resp | req: `operation`, `target`, `delay`; resp: `domain`, `operation`, `accepted` | Dom0 | 📄 **documented, not implemented** |

@@ -100,4 +100,5 @@ These rules apply to **all** `safecor` library API methods invoked in the MQTT e
 | `_components_helper.py` | `ComponentsHelper` | Component discovery helpers |
 | `_debugging.py` | `Debugging` | Debugging utilities |
 | `_direct_mount_manager.py` | `DirectMountManager` | Manages the direct USB mount from sys-usb via vchan+sshfs. Runs as a standalone process in a DomU. **Event-driven (NFR-3)**: keeps a persistent MQTT client and reacts to the bus — a one-shot `my_config` query determines the mount mode, and the `safecor_direct_mount` component state triggers the mount (`READY`) or unmount (`OFF`); a watchdog thread blocked on the sshfs process remounts on its death. |
+| `_restart_monitor.py` | `RestartMonitor` | Watches the local bus for non-forced `restart_domain` requests targeting this domain and reboots it (issue #278). Runs as a standalone process (the `restart-monitor` openrc service, deployed by `safecor-domu-base`). The platform guarantee that every business domain is self-restartable. |
 | `deprecated/` | — | Legacy code, do not extend |

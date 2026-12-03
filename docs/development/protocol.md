@@ -148,11 +148,17 @@ Transports and the message bus architecture: [../architecture/components/messagi
 { "domain_name": "my_domain", "forced": false }
 ```
 
-- `domain_name` (str): must match an existing Domain (`sys-usb`, `sys-gui`, or a domain defined in the `topology.json`).
-- `forced` (bool): if true, the restart is forced in Dom0 (Dom0 reboots the domain).  If false:
-  - **CORE domains** (e.g. `sys-usb`) self-restart: Dom0 publishes an `accepted` response and the domain itself handles the shutdown (stops SFTP channels, publishes components OFF, reboots).  The vchan tunnel manager and SFTP channel supervisor self-heal the domid after the reboot (ADR 0006).
-  - **BUSINESS domains** are refused with `refused` — Dom0 does not reboot them without `forced=True`.
-- Response: `system/workflow/restart_domain/response` — `{ "domain_name", "state", "reason" }` (same semantics as shutdown).
+- `domain_name` (str): must match an existing Domain (a CORE or BUSINESS domain defined in the `topology.json`).
+- `forced` (bool):
+  - **`false` (default)**: every domain is self-restartable. The target domain itself answers the requester with `accepted` and then reboots. Dom0 stays silent (no response, no reboot). The mechanism is the bus mirroring: the request is delivered to every domain's local broker, and the target domain's watcher (the `restart-monitor` service, deployed by `safecor-domu-base` in every domain) acts on it. A hung domain will not answer — escalate with `forced=true`.
+  - **`true`**: Dom0 takes over the reboot (`xl reboot`). This is the escape hatch for a hung or unknown target. Dom0 answers `accepted` (or `refused` if the domain is not in the topology).
+- Response: `system/workflow/restart_domain/response` — `{ "domain_name", "state", "reason" }`.
+
+**Edge cases**:
+- Targeting Dom0: Dom0 is not a topology domain. Non-forced → no response; forced → `xl reboot dom0` would reboot the whole system (out of scope for this contract).
+- Hung domain (kernel level): no response on non-forced ⇒ escalate with `forced=true`.
+- Concurrent/duplicate requests: the first reboot wins; subsequent ones are no-ops.
+- The response topic is shared: a requester observes responses of other restarts (pre-existing property of the bus).
 
 ## Logging
 
