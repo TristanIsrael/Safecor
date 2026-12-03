@@ -24,6 +24,10 @@ fi
 echo "Enable direct mount service"
 rc-update add direct-mount default
 
+echo "Enable restart monitor service"
+adduser -H -D -s /sbin/nologin -G safecor svc-restart-monitor
+rc-update add restart-monitor default
+
 echo "Enable vchan servers"
 rc-update add setup-vchan default
 rc-service setup-vchan start || true # Fail silently

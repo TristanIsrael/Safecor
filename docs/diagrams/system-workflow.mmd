@@ -18,7 +18,7 @@ stateDiagram-v2
     DEGRADED --> OPERATIONAL : self-heal, domid cache 1 s, SFTP re-pin 5 s [tunnel manager, SFTP supervisor]
     DEGRADED --> DOMAIN_RESTARTING : forced restart of hung domain [product API, core controller]
 
-    OPERATIONAL --> DOMAIN_RESTARTING : restart_domain, CORE self-restart or forced [product API, core controller]
+    OPERATIONAL --> DOMAIN_RESTARTING : restart_domain, self-restart or forced [product API, target domain / core controller]
     DOMAIN_RESTARTING --> OPERATIONAL : domain back, domids converged [tunnel manager, SFTP supervisor, controllers]
     DOMAIN_RESTARTING --> DEGRADED : reboot timeout, domain not back [reboot-domain.sh]
 

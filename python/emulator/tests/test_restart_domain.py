@@ -1,19 +1,23 @@
-"""Emulator round-trip tests for restart_domain (issue #275).
+"""Emulator round-trip tests for restart_domain (issues #275, #278).
 
 These exercise the full MQTT path: Emulator API → mock Dom0
 → response published back over the broker → Emulator API return value.
 
-They cover all four contract branches:
+They cover the contract branches (issue #278: every domain is
+self-restartable):
 1. CORE + forced=False → accepted (self-restart), domain recorded
 2. CORE + forced=True → accepted (Dom0 reboot), domain recorded
-3. BUSINESS + forced=False → refused + reason
+3. BUSINESS + forced=False → accepted (self-restart), domain recorded
 4. BUSINESS + forced=True → accepted (Dom0 reboot), domain recorded
+5. unknown + forced=False → no response, not recorded
+6. unknown + forced=True → refused (not found), not recorded
 """
 
 import json
 
 import pytest
 from safecor import System
+
 from safecor_emulator import Emulator
 
 _MINIMAL_TOPOLOGY = {
@@ -60,10 +64,13 @@ def em(tmp_path_factory):
     System().get_topology()
     yield emulator
     emulator.stop()
+    # Clean up the topology so other test modules (e.g. test_console)
+    # see the default (empty) topology.
+    System.reset_topology()
 
 
 def test_restart_core_not_forced_accepted(em):
-    """CORE + forced=False → accepted, domain in restarted_domains."""
+    """CORE + forced=False → accepted (self-restart), domain in restarted_domains."""
     resp = em.restart_domain("sys-usb", forced=False)
     assert resp is not None
     assert resp.get("state") == "accepted"
@@ -80,13 +87,17 @@ def test_restart_core_forced_accepted(em):
     assert "sys-usb" in em.restarted_domains
 
 
-def test_restart_business_not_forced_refused(em):
-    """BUSINESS + forced=False → refused with reason."""
+def test_restart_business_not_forced_accepted(em):
+    """BUSINESS + forced=False → accepted (self-restart), domain in restarted_domains.
+
+    Every domain is self-restartable (issue #278): the target domain
+    answers the requester and reboots itself.
+    """
     resp = em.restart_domain("myapp", forced=False)
     assert resp is not None
-    assert resp.get("state") == "refused"
-    assert "not self-restartable" in resp.get("reason", "")
-    assert "myapp" not in em.restarted_domains
+    assert resp.get("state") == "accepted"
+    assert resp.get("reason") == ""
+    assert "myapp" in em.restarted_domains
 
 
 def test_restart_business_forced_accepted(em):
@@ -99,3 +110,21 @@ def test_restart_business_forced_accepted(em):
     assert resp.get("state") == "accepted"
     assert resp.get("reason") == ""
     assert "myapp" in em.restarted_domains
+
+
+def test_restart_unknown_not_forced_no_response(em):
+    """Unknown domain + forced=False → nobody can answer, not recorded."""
+    before = list(em.restarted_domains)
+    resp = em.restart_domain("ghost", forced=False)
+    assert resp in (None, {})
+    assert em.restarted_domains == before
+
+
+def test_restart_unknown_forced_refused(em):
+    """Unknown domain + forced=True → Dom0 refuses, not recorded."""
+    before = list(em.restarted_domains)
+    resp = em.restart_domain("ghost", forced=True)
+    assert resp is not None
+    assert resp.get("state") == "refused"
+    assert "not found" in resp.get("reason", "")
+    assert em.restarted_domains == before

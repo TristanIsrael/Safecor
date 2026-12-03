@@ -19,7 +19,6 @@ from safecor import (
     Topics,
     topology,
 )
-from safecor._topology import DomainType
 
 from ..events import EventBus
 
@@ -95,22 +94,40 @@ class MockDom0Controller:
     def handle_restart_domain(self, domain_name: str, forced: bool = False) -> dict:
         """Handle a restart_domain request from the emulator API.
 
-        Mirrors the Dom0Controller contract: forced=True → Dom0 reboot for
-        any domain; forced=False → CORE self-restart, BUSINESS refused.
+        Mirrors the Dom0Controller contract (issue #278): forced=True →
+        Dom0 reboots the domain (refused if the domain is not in the loaded
+        topology); forced=False → the target domain self-restarts and answers
+        the requester (no answer if the domain is unknown). The emulator plays
+        the target domain's role on the non-forced path.
+
+        Mock leniency: when no topology is loaded (the default profile), the
+        mock accepts any domain name (the scenario API is a test double).
         """
         # Re-read topology from module in case it was rebound by
         # System.get_topology() (which does global topology = ...).
         from safecor._system import topology as loaded_topology
 
         domain = loaded_topology.domain(domain_name)
-        if forced or (domain is not None and domain.domain_type == DomainType.CORE):
+        # Mock leniency: no topology loaded → accept any domain name.
+        topology_loaded = len(loaded_topology.domains) > 0
+
+        if forced:
+            if domain is None and topology_loaded:
+                response = ResponseFactory.create_response_restart_domain(
+                    domain_name, False, f"Domain {domain_name} not found"
+                )
+            else:
+                self.__restarted_domains.append(domain_name)
+                response = ResponseFactory.create_response_restart_domain(
+                    domain_name, True, ""
+                )
+        else:
+            if domain is None and topology_loaded:
+                # No such domain in the loaded topology: nobody can answer.
+                return {}
             self.__restarted_domains.append(domain_name)
             response = ResponseFactory.create_response_restart_domain(
                 domain_name, True, ""
-            )
-        else:
-            response = ResponseFactory.create_response_restart_domain(
-                domain_name, False, f"Domain {domain_name} is not self-restartable"
             )
         self.__publish(f"{Topics.RESTART_DOMAIN}/response", response)
         return response
@@ -217,18 +234,30 @@ class MockDom0Controller:
             return
         forced = payload.get("forced", False)
 
-        # Mirror the Dom0Controller contract: forced=True takes precedence
-        # for any domain (Dom0 reboot). CORE domains with forced=False
-        # self-restart. BUSINESS domains with forced=False are refused.
+        # Mirror the Dom0Controller contract (issue #278): forced=True →
+        # Dom0 reboots any domain (refused if not in the loaded topology);
+        # forced=False → the target domain self-restarts and answers the
+        # requester (the emulator plays the target domain's role), no answer
+        # if the domain is unknown. Mock leniency: no topology loaded →
+        # accept any domain name.
         domain = topology.domain(domain_name)
-        if domain is not None and (forced or domain.domain_type == DomainType.CORE):
+        topology_loaded = len(topology.domains) > 0
+        if forced:
+            if domain is None and topology_loaded:
+                response = ResponseFactory.create_response_restart_domain(
+                    domain_name, False, f"Domain {domain_name} not found"
+                )
+            else:
+                self.__restarted_domains.append(domain_name)
+                response = ResponseFactory.create_response_restart_domain(
+                    domain_name, True, ""
+                )
+        else:
+            if domain is None and topology_loaded:
+                return
             self.__restarted_domains.append(domain_name)
             response = ResponseFactory.create_response_restart_domain(
                 domain_name, True, ""
-            )
-        else:
-            response = ResponseFactory.create_response_restart_domain(
-                domain_name, False, f"Domain {domain_name} is not self-restartable"
             )
         self.__publish(f"{Topics.RESTART_DOMAIN}/response", response)
 

@@ -12,9 +12,9 @@
 The domid cache at ``/local/domain/system/domids/<name>`` was originally the
 **source of truth** for Dom0-side components (vchan tunnel manager, SFTP channel
 manager) that needed to pin a vchan server to a domain's domid.  This worked
-until the self-restart flow was introduced: when a CORE domain (e.g. ``sys-usb``)
-restarts itself via the ``restart_domain`` API, Dom0 accepts the request (no
-Dom0 reboot) and the domain reboots.  The reboot creates a **new domid**
+until the self-restart flow was introduced: when a domain (e.g. ``sys-usb`` or a
+business domain) restarts itself via the ``restart_domain`` API (non-forced),
+Dom0 stays silent and the domain reboots.  The reboot creates a **new domid**
 assigned by the hypervisor.
 
 DomUs cannot write back the new domid to Dom0's xenstore (no
@@ -44,10 +44,12 @@ cache**:
    channel dies (old domid gone) or when a domid changes, the supervisor
    restarts the channel with the current domid.
 
-3. **restart_domain contract** — CORE domains are self-restartable: Dom0
-   publishes an ``accepted`` response and the domain restarts itself.
-   BUSINESS domains are only restartable when `forced=True` (Dom0-initiated
-   reboot), because Dom0 has no self-heal mechanism for them.
+3. **restart_domain contract** — Every domain is self-restartable (issue #278):
+   a non-forced request is delegated to the target domain itself, which
+   answers the requester with `accepted` and then reboots (the `restart-monitor`
+   service, deployed in every domain by `safecor-domu-base`). Dom0
+   stays silent on this path. A forced request (`forced=True`) is handled by
+   Dom0 (`xl reboot`), the escape hatch for a hung domain that did not answer.
 
 4. **XenStore as the access mechanism** — all library and Dom0-script
    xenstore access uses the `XenStore` class (`xen.lowlevel.xs`,
@@ -72,9 +74,9 @@ cache**:
   package, and the orphaned copy it left on upgraded systems is now removed
   by the `post-install`/`post-deinstall` hooks (run 21 found it still present
   after the upgrade — design rule #10).
-- **Self-restart of CORE domains** (the original issue #275 scenario) now
-  works end-to-end: Dom0 accepts → domain self-reboots → vchan tunnel manager
-  self-heals the cache → supervisor thread restarts SFTP channels.
+- **Self-restart of any domain** (issue #278) now works end-to-end: the
+  target domain answers the requester → reboots itself → vchan tunnel manager
+  self-heals the cache → supervisor thread restarts SFTP channels (in `sys-usb`).
 
 ## Run 21 (hardware validation) and follow-ups
 

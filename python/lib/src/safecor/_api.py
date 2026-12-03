@@ -731,8 +731,12 @@ class Api(metaclass=SingletonMeta):
 
         Args:
             domain_name(str): The name of the Domain to restart.
-            forced(bool, optional): If True, Dom0 initiates the reboot.
-                If False (default), the restart is delegated to the domain itself.
+            forced(bool, optional): If True, Dom0 initiates the reboot
+                (the escape hatch for a hung domain; the response comes
+                from Dom0). If False (default), the target domain
+                self-restarts: it answers the requester with ``accepted``
+                and then reboots itself (no response means the domain is
+                unknown or hung — escalate with ``forced=True``).
         """
 
         payload = RequestFactory.create_request_restart_domain(domain_name, forced)
