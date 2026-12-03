@@ -78,6 +78,7 @@ from ._debugging import Debugging
 from ._api_helper import ApiHelper
 from ._sys_usb_controller import SysUsbController
 from ._direct_mount_manager import DirectMountManager
+from ._restart_monitor import RestartMonitor
 
 __all__ = [
     "__version__",
@@ -129,6 +130,7 @@ __all__ = [
     "ApiHelper",
     "SysUsbController",
     "DirectMountManager",
+    "RestartMonitor",
 ]
 
 logging.getLogger(__name__).addHandler(NullHandler())
