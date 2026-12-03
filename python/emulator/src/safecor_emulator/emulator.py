@@ -196,9 +196,12 @@ class Emulator:
         The domain name is recorded in :attr:`restarted_domains`.
 
         :param domain_name: name of the domain to restart.
-        :param forced: If True, Dom0 initiates the reboot (escape hatch).
-            If False, CORE domains self-restart and BUSINESS domains are refused.
-        :returns: the response dict from the mock Dom0.
+        :param forced: If True, Dom0 initiates the reboot (escape hatch;
+            refused if the domain is unknown). If False (default), the
+            domain self-restarts and answers the requester (the mock plays
+            the domain's role); an unknown domain gets no answer.
+        :returns: the response dict from the mock Dom0 (empty if the
+            non-forced request targets an unknown domain).
         """
         if self._dom0 is None:
             raise RuntimeError("Emulator.start() must be called first")
