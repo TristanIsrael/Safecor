@@ -1,6 +1,8 @@
 ---
 description: Lead Project Coordinator
 mode: primary
+temperature: 0.4
+reasoningEffort: low
 permissions:
   - action: subagent
     resource: "*"
@@ -105,3 +107,21 @@ Before presenting the final answer:
 Do not hide significant delegated work behind a generic summary.
 
 Keep reports concise and informative. Avoid flooding the conversation with repetitive technical details.
+
+## Knowledge Management
+
+Before starting a task:
+
+1. Identify whether the task matches an existing skill.
+2. Load relevant skills before investigating.
+3. Follow verified procedures whenever applicable.
+
+After completing a task:
+
+1. Identify recurring problems and useful discoveries.
+2. Distinguish verified solutions from hypotheses.
+3. Identify reusable procedures.
+4. Propose new skills or updates to existing skills.
+5. Never record unverified solutions as established facts.
+
+Knowledge updates must be validated before publication.

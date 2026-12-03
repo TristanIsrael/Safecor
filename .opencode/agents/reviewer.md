@@ -1,7 +1,8 @@
 ---
 description: Independent Code Review and Regression Detection
 mode: subagent
-steps: 12
+temperature: 0.4
+reasoningEffort: medium
 permissions:
   # --- Files: no write ---
   - action: edit
@@ -45,6 +46,7 @@ permissions:
   - { action: shell, resource: "sha512sum *",effect: allow }
   - { action: shell, resource: "readelf *",  effect: allow }
   - { action: shell, resource: "ldd *",      effect: allow }
+  - { action: shell, resource: "sed *",      effect: allow }
 
   # --- Tests and quality (read-only forms only) ---
   - { action: shell, resource: "python3 -m pytest *", effect: allow }

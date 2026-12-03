@@ -1,7 +1,8 @@
 ---
 description: Python and Qt Development and Test Implementation
 mode: subagent
-steps: 30
+temperature: 0.5
+reasoningEffort: medium
 permissions:
   - action: read
     resource: "*"
@@ -52,7 +53,7 @@ permissions:
     resource: "git push *"
     effect: ask
   - action: shell
-    resource: "echo *"
+    resource: "* echo *"
     effect: allow
   - action: shell
     resource: "xargs *"
@@ -119,10 +120,10 @@ permissions:
     resource: "~/work/opencode/tmp/safecor-venv/*"
     effect: allow
   - action: shell
-    resource: "ruff *"
+    resource: "* ruff *"
     effect: allow
   - action: shell
-    resource: "pytest *"
+    resource: "* pytest *"
     effect: allow 
   - action: shell
     resource: "tee *"
@@ -133,6 +134,21 @@ permissions:
   - action: shell
     resource: "sleep *"
     effect: allow 
+  - action: shell
+    resource: "*-m pytest*"
+    effect: allow
+  - action: shell
+    resource: "*-m coverage*"
+    effect: allow
+  - action: shell
+    resource: "pytest *"
+    effect: allow
+  - action: shell
+    resource: "sh -n *"
+    effect: allow
+  - action: shell
+    resource: "bash -n *"
+    effect: allow
   # --- Sub-agents: no nesting ---
   - action: subagent
     resource: "*"
