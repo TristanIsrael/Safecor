@@ -9,7 +9,7 @@ permissions:
     effect: deny
   - action: shell
     resource: "*"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git show *"
     effect: allow
@@ -20,7 +20,19 @@ permissions:
     resource: "head *"
     effect: allow
   - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
     resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "tail *"
+    effect: allow
+  - action: shell
+    resource: "cat *"
+    effect: allow
+  - action: shell
+    resource: "sshpass *"
     effect: allow
   - action: subagent
     resource: "*"
