@@ -13,6 +13,7 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import time
 from enum import Enum
 from threading import Thread
 from typing import Callable, Optional
@@ -49,6 +50,13 @@ class XenStore:
     ``set-xenstore-permissions.sh`` and ADR 0006).
     """
 
+    #: Consecutive ``read_watch`` failures tolerated before the monitor
+    #: thread gives up (the XenStore connection is considered dead).
+    __READ_WATCH_MAX_FAILURES = 5
+    #: Backoff (seconds) after a ``read_watch`` failure, before the watches
+    #: are resynchronized and the loop retries.
+    __READ_WATCH_BACKOFF = 0.5
+
     def __init__(self):
         self.__xs = xapi.xs()
         # Per-instance monitoring state (see monitor()):
@@ -56,6 +64,10 @@ class XenStore:
         self.__watches: dict = {}
         self.__monitoring_running = False
         self.__can_run = False
+        # Tokens whose latest error has already been reported at error
+        # level: while a token is in this set, its subsequent errors are
+        # logged at debug level at most (cleared on a successful dispatch).
+        self.__tokens_in_error: set = set()
 
     def read(self, domain_name: str, key: str) -> Optional[str]:
         """Reads a key of a domain's XenStore subtree.
@@ -184,6 +196,13 @@ class XenStore:
         short and non-blocking.  Watch registration (``xs.watch``) may raise
         when the current domain lacks the tell permission on the node.
 
+        The reader thread is fault-tolerant: a failing ``read_watch`` is
+        logged with its error detail, the watches are resynchronized and the
+        loop retries after a short backoff (it gives up only after a run of
+        consecutive failures or on ``stop()``); a failing dispatch is logged
+        once per token at error level and the watch of the token is
+        resynchronized, so monitoring continues.
+
         Args:
             domain_name: The domain alias (see :class:`XsDomain`) or name
                 (see :meth:`read`).
@@ -220,17 +239,46 @@ class XenStore:
         registered callback with the current value of the watched key.
         A missing key is not an error: the callback is invoked with
         ``None`` and the monitoring continues.
+
+        Failures are never silent: a failing ``read_watch`` is logged with
+        its error detail, the watches are resynchronized and the loop
+        retries after a short backoff (the thread gives up only after a run
+        of consecutive failures or when ``stop()`` is called); a failing
+        dispatch is logged once per token at error level (subsequent errors
+        for the same token at debug level) and the watch of the token is
+        resynchronized.
         """
 
         self.__monitoring_running = True
+        logger = SysLogger("XenStore")
+        read_watch_failures = 0
 
         while self.__can_run:
             try:
                 path, token = self.__xs.read_watch()
-            except Exception:
-                # The connection is gone (e.g. shutdown): the watch queue no
-                # longer exists, stop dispatching.
-                break
+            except Exception as exc:
+                read_watch_failures += 1
+                if read_watch_failures >= self.__READ_WATCH_MAX_FAILURES:
+                    logger.error(
+                        f"XenStore read_watch failed {read_watch_failures} "
+                        f"consecutive times (last error: {exc!r}); giving up "
+                        f"on the monitor thread"
+                    )
+                    break
+                logger.error(
+                    f"XenStore read_watch failed ({exc!r}); backing off and "
+                    f"resynchronizing the watches"
+                )
+                if not self.__can_run:
+                    # stop() was called while handling the failure.
+                    break
+                time.sleep(self.__READ_WATCH_BACKOFF)
+                # Best effort: resynchronize every watch (each resync is
+                # guarded, a failing one is logged, not fatal).
+                self.__resync_all_watches()
+                continue
+            read_watch_failures = 0
+
             if not self.__can_run:
                 # stop() was called while waiting: drop the event.
                 break
@@ -244,12 +292,22 @@ class XenStore:
                 # with a deleted node).
                 self.__sync_watches(token)
                 if value is None:
-                    SysLogger("XenStore").warn(
-                        f"No value found in XenStore for {key_path}"
-                    )
+                    logger.warn(f"No value found in XenStore for {key_path}")
                 callback(value)
-            except Exception as e:
-                SysLogger("XenStore").error(f"Monitoring error: {str(e)}")
+                # The token is healthy again: lift the error suppression.
+                self.__tokens_in_error.discard(token)
+            except Exception as exc:
+                self.__log_token_error(
+                    token, f"Monitoring error: {exc!r}; resynchronizing the watch"
+                )
+                # Best-effort resync of the watch of the failed token: a
+                # failing resync is logged, not fatal.
+                try:
+                    self.__sync_watches(token)
+                except Exception as sync_exc:
+                    self.__log_token_error(
+                        token, f"Resynchronizing the watch failed: {sync_exc!r}"
+                    )
 
     def __sync_watches(self, token: str) -> None:
         """(Re)attaches the watch of *token* to the right node.
@@ -258,13 +316,56 @@ class XenStore:
         parent directory (a XenStore watch cannot be set on a missing node,
         and a node's watch dies when the node is deleted).  Setting a watch
         with the same (path, token) pair is idempotent.
+
+        A failing read or watch registration is reported with its error
+        detail (error level once per token, then debug — see
+        ``__log_token_error``) and re-raised: the caller decides whether to
+        continue (the monitor loop guards every resynchronization call).
         """
 
         _callback, key_path, parent_path = self.__watches[token]
-        if self.read_path(key_path) is not None:
-            self.__xs.watch(key_path, token)
+        try:
+            if self.read_path(key_path) is not None:
+                self.__xs.watch(key_path, token)
+            else:
+                self.__xs.watch(parent_path, token)
+        except Exception as exc:
+            self.__log_token_error(token, f"Reattaching the watch failed: {exc!r}")
+            raise
+
+    def __resync_all_watches(self) -> None:
+        """Resynchronizes every registered watch (best effort).
+
+        Each resynchronization is guarded: a failing one is logged (error
+        level once per token, then debug) and the others still run.  Used
+        after a ``read_watch`` failure, when the watch state on the
+        connection may have been lost.
+        """
+
+        for token in list(self.__watches):
+            try:
+                self.__sync_watches(token)
+            except Exception as exc:
+                self.__log_token_error(
+                    token, f"Resynchronizing the watch failed: {exc!r}"
+                )
+
+    def __log_token_error(self, token: str, message: str) -> None:
+        """Logs an error about a monitored token (warn-once per token).
+
+        The first error of a token is reported at error level; while the
+        token stays in the error state, its subsequent errors are logged at
+        debug level at most.  The state is cleared by a successful dispatch
+        (see ``__do_monitor``), so a token that recovers and fails again is
+        reported at error level again.
+        """
+
+        logger = SysLogger("XenStore")
+        if token in self.__tokens_in_error:
+            logger.debug(f"{message} (already reported for token {token!r})")
         else:
-            self.__xs.watch(parent_path, token)
+            self.__tokens_in_error.add(token)
+            logger.error(f"{message} (token {token!r})")
 
     def __get_domain_id(self, domain_name: str) -> str:
         """Resolves a domain name to its XenStore path component.

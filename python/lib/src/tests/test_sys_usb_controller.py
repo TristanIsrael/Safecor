@@ -10,6 +10,7 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import fcntl
 import json
 import os
 import shlex
@@ -339,6 +340,200 @@ class TestSftpChannelFunctions(unittest.TestCase):
             self.assertTrue(Path(wrapper_path).exists())
             content = Path(wrapper_path).read_text()
             self.assertIn("/usr/bin/bwrap --tmpfs", content)
+
+
+class TestSftpChannelLocking(unittest.TestCase):
+    """Per-channel lock of the SFTP channel (un)start (issue #279).
+
+    start_sftp_channel / stop_sftp_channel are serialized by an exclusive
+    flock on ``{SFTP_RUNTIME_DIR}/vchan-<name>.lock``; the start re-checks
+    the channel liveness under the lock (skip when the requested domid
+    already owns the channel, re-pin restart otherwise).
+    """
+
+    def _classify(self, argv):
+        """Classify one start-stop-daemon argv: stop / socat / vchan."""
+        if "--stop" in argv:
+            return "stop"
+        if "/usr/bin/socat" in argv:
+            return "socat"
+        if "/usr/bin/vchan-socket-proxy" in argv:
+            return "vchan"
+        return "other"
+
+    def _alive_channel(self, runtime):
+        """Fake a live channel (pidfiles naming this process + socket)."""
+        pid = os.getpid()
+        Path(f"{runtime}/socat-app1.pid").write_text(f"{pid}\n")
+        Path(f"{runtime}/vchan-app1.pid").write_text(f"{pid}\n")
+        Path(f"{runtime}/vchan-app1.sock").touch()
+
+    def test_concurrent_starts_are_serialized(self):
+        """Two concurrent starts of the same channel collapse into
+        contiguous, non-interleaved stop/start blocks (the lock
+        serializes the whole stop+start sequence)."""
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            tempfile.TemporaryDirectory() as wrappers,
+            mock.patch.object(suc, "SFTP_RUNTIME_DIR", runtime),
+            mock.patch.object(suc, "SANDBOX_WRAPPER_DIR", wrappers),
+        ):
+            calls = []
+            calls_lock = threading.Lock()
+            barrier = threading.Barrier(2)
+
+            def fake_run(argv, **kwargs):
+                with calls_lock:
+                    calls.append(list(argv))
+                time.sleep(0.02)  # widen the race window
+                return mock.Mock(returncode=0)
+
+            def worker():
+                barrier.wait()
+                suc.start_sftp_channel(
+                    "app1",
+                    domid=5,
+                    mode=MountMode.RW,
+                    uid=1002,
+                    gid=2000,
+                    ctx=make_context(),
+                )
+
+            with mock.patch(
+                "safecor._sys_usb_controller.subprocess.run",
+                side_effect=fake_run,
+            ):
+                threads = [threading.Thread(target=worker) for _ in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+            self.assertEqual(len(calls), 8)
+            # Each block (the first 4 calls and the last 4) must be a
+            # contiguous stop/start sequence: no interleaving.
+            for block in (calls[:4], calls[4:]):
+                self.assertEqual(
+                    [self._classify(argv) for argv in block],
+                    ["stop", "stop", "socat", "vchan"],
+                )
+
+    def test_start_skips_when_already_alive_same_domid(self):
+        """A live channel with the requested domid is not restarted: only
+        the (ineffective) stop runs and the skip is logged."""
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            tempfile.TemporaryDirectory() as wrappers,
+            tempfile.TemporaryDirectory() as logs,
+            mock.patch.object(suc, "SFTP_RUNTIME_DIR", runtime),
+            mock.patch.object(suc, "SANDBOX_WRAPPER_DIR", wrappers),
+            mock.patch.object(suc, "SFTP_CHANNEL_LOG", f"{logs}/direct-mount.log"),
+        ):
+            self._alive_channel(runtime)
+            # The stop does not take the channel down: the live processes
+            # keep running (os.remove is inert for the socket).
+            with (
+                mock.patch("os.remove"),
+                mock.patch(
+                    "os.path.exists",
+                    side_effect=lambda p: p.startswith("/proc/") or p.endswith(".sock"),
+                ),
+                mock.patch("safecor._sys_usb_controller.subprocess.run") as run_mock,
+                mock.patch.object(suc, "channel_vchan_domid", return_value=5),
+            ):
+                suc.start_sftp_channel(
+                    "app1",
+                    domid=5,
+                    mode=MountMode.RW,
+                    uid=1002,
+                    gid=2000,
+                    ctx=make_context(),
+                )
+            argvs = [c.args[0] for c in run_mock.call_args_list]
+            self.assertEqual([self._classify(a) for a in argvs], ["stop", "stop"])
+            log_content = Path(f"{logs}/direct-mount.log").read_text()
+            self.assertIn("skipping start", log_content)
+
+    def test_start_restarts_when_alive_with_other_domid(self):
+        """A live channel pinned to another domid is stopped again and
+        restarted (re-pin): stop x2 (first stop, retry stop) then start."""
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            tempfile.TemporaryDirectory() as wrappers,
+            mock.patch.object(suc, "SFTP_RUNTIME_DIR", runtime),
+            mock.patch.object(suc, "SANDBOX_WRAPPER_DIR", wrappers),
+        ):
+            self._alive_channel(runtime)
+            with (
+                mock.patch("os.remove"),
+                mock.patch(
+                    "os.path.exists",
+                    side_effect=lambda p: p.startswith("/proc/") or p.endswith(".sock"),
+                ),
+                mock.patch("safecor._sys_usb_controller.subprocess.run") as run_mock,
+                mock.patch.object(suc, "channel_vchan_domid", return_value=7),
+            ):
+                suc.start_sftp_channel(
+                    "app1",
+                    domid=5,
+                    mode=MountMode.RW,
+                    uid=1002,
+                    gid=2000,
+                    ctx=make_context(),
+                )
+            argvs = [c.args[0] for c in run_mock.call_args_list]
+            self.assertEqual(
+                [self._classify(a) for a in argvs],
+                ["stop", "stop", "stop", "stop", "socat", "vchan"],
+            )
+
+    def test_stop_sftp_channel_serialized_by_lock(self):
+        """stop_sftp_channel holds the per-channel lock while stopping."""
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            tempfile.TemporaryDirectory() as wrappers,
+            mock.patch.object(suc, "SFTP_RUNTIME_DIR", runtime),
+            mock.patch.object(suc, "SANDBOX_WRAPPER_DIR", wrappers),
+            mock.patch("safecor._sys_usb_controller._do_stop_sftp_channel") as stop,
+            mock.patch("safecor._sys_usb_controller.fcntl.flock") as flock,
+        ):
+            suc.stop_sftp_channel("app1")
+            stop.assert_called_once_with("app1")
+            self.assertEqual(
+                [c.args[1] for c in flock.call_args_list],
+                [fcntl.LOCK_EX, fcntl.LOCK_UN],
+            )
+
+    def test_acquire_channel_lock_returns_none_without_runtime_dir(self):
+        """A missing runtime directory degrades to no lock (None)."""
+        with mock.patch.object(
+            suc, "SFTP_RUNTIME_DIR", "/nonexistent/safecor/direct-mount"
+        ):
+            self.assertIsNone(suc._acquire_channel_lock("app1"))
+
+    def test_acquire_channel_lock_flock_failure_returns_none(self):
+        """A flock failure degrades to no lock (None, fd closed)."""
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            mock.patch.object(suc, "SFTP_RUNTIME_DIR", runtime),
+            mock.patch("safecor._sys_usb_controller.fcntl.flock", side_effect=OSError),
+            mock.patch("safecor._sys_usb_controller.os.close") as close,
+        ):
+            self.assertIsNone(suc._acquire_channel_lock("app1"))
+            close.assert_called_once()
+
+    def test_release_channel_lock(self):
+        """None is a no-op; a real fd is unlocked and closed."""
+        suc._release_channel_lock(None)  # must not raise
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            mock.patch("safecor._sys_usb_controller.fcntl.flock") as flock,
+        ):
+            fd = os.open(f"{runtime}/vchan-app1.lock", os.O_CREAT | os.O_RDWR, 0o644)
+            with mock.patch("safecor._sys_usb_controller.os.close") as close:
+                suc._release_channel_lock(fd)
+            flock.assert_called_once_with(fd, fcntl.LOCK_UN)
+            close.assert_called_once_with(fd)
 
 
 class TestDirectMountComponentState(unittest.TestCase):

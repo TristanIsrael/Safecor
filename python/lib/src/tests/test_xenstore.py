@@ -293,6 +293,214 @@ class TestMonitor(XenStoreTestCase):
         self.assertEqual(received, [])
 
 
+class TestMonitorResilience(XenStoreTestCase):
+    """Resilience of the watch reader loop (issue #279).
+
+    A failing ``read_watch`` is logged with its error detail, the watches
+    are resynchronized and the loop retries after a short backoff (it gives
+    up only after a run of consecutive failures or on ``stop()``); a failing
+    dispatch or watch resynchronization is reported at error level once per
+    token (then debug level at most) and the monitoring continues.
+    """
+
+    BACKOFF_ATTR = "_XenStore__READ_WATCH_BACKOFF"
+
+    def test_read_watch_failure_recovers_and_logs_once(self):
+        """A transient read_watch failure is logged once at error level,
+        the watches are resynchronized and the next event is still
+        dispatched (the loop survives)."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        original_read_watch = self.fake.read_watch
+        original_watch = self.fake.watch
+        watch_calls = []
+        state = {"failures": 0}
+
+        def failing_read_watch():
+            if state["failures"] < 1:
+                state["failures"] += 1
+                raise OSError(7, "Argument list too long")
+            return original_read_watch()
+
+        def counting_watch(path, token):
+            watch_calls.append((path, token))
+            original_watch(path, token)
+
+        self.fake.read_watch = failing_read_watch
+        self.fake.watch = counting_watch
+
+        with (
+            mock.patch.object(xs_mod.XenStore, self.BACKOFF_ATTR, 0.01),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+            )
+            # Wait for the read_watch failure to be handled.
+            deadline = time.time() + 2.0
+            while state["failures"] < 1 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["failures"], 1)
+
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+
+            # One error log for the read_watch failure (with the detail).
+            self.assertEqual(logger_cls.return_value.error.call_count, 1)
+            self.assertIn(
+                "read_watch", str(logger_cls.return_value.error.call_args_list[0])
+            )
+            # The watches were resynchronized after the failure (the initial
+            # sync plus at least one resync).
+            self.assertGreaterEqual(len(watch_calls), 2)
+        self.xs.stop()
+
+    def test_repeated_dispatch_error_logged_once_per_token(self):
+        """A callback that keeps failing for the same token is reported at
+        error level only once (subsequent failures at debug level); the loop
+        survives and a later success lifts the error suppression."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        state = {"calls": 0}
+
+        def flaky_callback(value):
+            state["calls"] += 1
+            if state["calls"] <= 2:
+                raise RuntimeError("boom")
+
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            self.xs.monitor("system", "debug_on", "tok", flaky_callback)
+            for _ in range(3):
+                self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            deadline = time.time() + 2.0
+            while state["calls"] < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["calls"], 3)
+
+            # Exactly one error line for the two failing dispatches.
+            self.assertEqual(logger_cls.return_value.error.call_count, 1)
+            self.assertIn(
+                "Monitoring error",
+                str(logger_cls.return_value.error.call_args_list[0]),
+            )
+            self.assertGreaterEqual(logger_cls.return_value.debug.call_count, 1)
+            # The successful dispatch cleared the suppression state.
+            self.assertEqual(self.xs._XenStore__tokens_in_error, set())
+        self.xs.stop()
+
+    def test_read_watch_gives_up_after_consecutive_failures(self):
+        """Five consecutive read_watch failures end the loop with a
+        'giving up' error (the connection is considered dead): subsequent
+        events are no longer dispatched."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        original_read_watch = self.fake.read_watch
+        state = {"failures": 0}
+
+        def failing_read_watch():
+            if state["failures"] < 5:
+                state["failures"] += 1
+                raise OSError(7, "Argument list too long")
+            return original_read_watch()
+
+        self.fake.read_watch = failing_read_watch
+        with (
+            mock.patch.object(xs_mod.XenStore, self.BACKOFF_ATTR, 0.01),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor("system", "debug_on", "tok", received.append)
+            deadline = time.time() + 2.0
+            while state["failures"] < 5 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["failures"], 5)
+
+            # The loop has given up: a new event is not dispatched.
+            time.sleep(0.1)
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            time.sleep(0.3)
+            self.assertEqual(received, [])
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("giving up" in m for m in error_msgs))
+        self.xs.stop()
+
+    def test_stop_during_read_watch_failure_ends_loop(self):
+        """A stop() while a read_watch failure is handled ends the loop
+        quietly: the single failure is logged once, with no 'giving up'."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+
+        def stopping_read_watch():
+            self.xs.stop()
+            raise OSError(7, "Argument list too long")
+
+        self.fake.read_watch = stopping_read_watch
+        with (
+            mock.patch.object(xs_mod.XenStore, self.BACKOFF_ATTR, 0.01),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor("system", "debug_on", "tok", received.append)
+            deadline = time.time() + 2.0
+            while (
+                logger_cls.return_value.error.call_count < 1 and time.time() < deadline
+            ):
+                time.sleep(0.01)
+            time.sleep(0.1)
+
+            # The loop is gone: the event is not dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            time.sleep(0.2)
+            self.assertEqual(received, [])
+            self.assertEqual(logger_cls.return_value.error.call_count, 1)
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertFalse(any("giving up" in m for m in error_msgs))
+        self.xs.stop()
+
+    def test_watch_failure_logged_once_and_loop_survives(self):
+        """A watch registration failure (e.g. a missing tell permission) is
+        reported at error level once per token, the callback is skipped
+        (the resync failed before it) and the loop keeps consuming events."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        original_watch = self.fake.watch
+        original_read_watch = self.fake.read_watch
+        done = threading.Event()
+        watch_state = {"calls": 0}
+
+        def flaky_watch(path, token):
+            watch_state["calls"] += 1
+            if watch_state["calls"] >= 2:
+                raise OSError("fake tell permission denied")
+            original_watch(path, token)
+
+        def counting_read_watch():
+            result = original_read_watch()
+            if self.fake.read_watch_count >= 3:
+                done.set()
+            return result
+
+        self.fake.watch = flaky_watch
+        self.fake.read_watch = counting_read_watch
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            self.xs.monitor("system", "debug_on", "tok", received.append)
+            for _ in range(3):
+                self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(done)
+
+            # The callback was skipped (the watch resync failed before it)
+            # but the loop consumed every event.
+            self.assertEqual(received, [])
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertEqual(len(error_msgs), 1)
+            self.assertIn("Reattaching the watch failed", error_msgs[0])
+            # The suppression state is set for the failing token.
+            self.assertEqual(self.xs._XenStore__tokens_in_error, {"tok"})
+        self.xs.stop()
+
+
 @unittest.skipUnless(
     BINDINGS_AVAILABLE,
     "xen.lowlevel.xs bindings (or the emulator fake) are not available",

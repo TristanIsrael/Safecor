@@ -49,7 +49,7 @@ sphinx-autobuild = "^2024.0"
 
 [tool.poetry]
 name = "safecor"
-version = "2.0.0"
+version = "2.0.1"
 description = "Safecor python package"
 authors = ["Tristan ISRAËL <tristan.israel@alefbet.net>"]
 packages = [

@@ -7,6 +7,7 @@ Safecor Licence — see python/lib/LICENCE.md
 """
 
 import base64
+import fcntl
 import json
 import os
 import pwd
@@ -91,6 +92,10 @@ SFTP_USER = "svc-sys-usb-sftp"
 # per-domain log and the sandbox passwd of every channel.
 SFTP_RUNTIME_DIR = "/var/run/safecor/direct-mount"
 SANDBOX_PASSWD = f"{SFTP_RUNTIME_DIR}/sftp-sandbox-passwd"
+
+# The persistent channel-lifecycle log (created by the controller initd),
+# complementing the ephemeral MQTT-based Logger.
+SFTP_CHANNEL_LOG = "/var/log/safecor/direct-mount.log"
 
 # Sandbox wrapper scripts of the direct mount channels, one per domain.
 # socat's address parser caps every address parameter at 512 bytes, so
@@ -376,10 +381,139 @@ def write_sandbox_wrapper(name: str, args: list[str]) -> str:
     return path
 
 
-def stop_sftp_channel(name: str) -> None:
+def sftp_channel_alive(name: str) -> bool:
+    """Returns True if the vchan server of *name* is alive.
+
+    Checks that the socat and vchan pidfiles name running processes
+    (``/proc/<pid>``) and that the channel socket exists. This is the
+    boot-time liveness verification (also used by the controller through
+    :meth:`SysUsbController._SysUsbController__is_channel_alive`),
+    factored at module level so the channel start can re-check it under
+    the per-channel lock.
+
+    Args:
+        name: Domain name (used to locate pidfiles and socket).
+
+    Returns:
+        True if the channel is alive.
+    """
+    for kind in ("socat", "vchan"):
+        pidfile = f"{SFTP_RUNTIME_DIR}/{kind}-{name}.pid"
+        try:
+            pid = int(Path(pidfile).read_text().strip())
+        except (OSError, ValueError):
+            return False
+        if not os.path.exists(f"/proc/{pid}"):
+            return False
+    # vchan socket must also exist.
+    sock = f"{SFTP_RUNTIME_DIR}/vchan-{name}.sock"
+    return os.path.exists(sock)
+
+
+def channel_vchan_domid(name: str) -> int | None:
+    """Extract the domid from the vchan server process command line.
+
+    Reads the vchan pidfile, then parses ``/proc/<pid>/cmdline``
+    (null-separated tokens) looking for ``vchan-socket-proxy -m
+    server`` and returns the domid argument immediately after ``server``.
+    This is the module-level version of the controller's
+    :meth:`SysUsbController._SysUsbController__get_channel_domid`,
+    factored out so the channel start can compare the live domid with
+    the requested one under the per-channel lock.
+
+    Returns:
+        The domid as an integer, or **None** if the process is gone or
+        the command line cannot be parsed.  An unparseable cmdline is
+        treated conservatively: the caller will restart the channel
+        rather than risk leaving it pinned to a stale domid.
+    """
+    pidfile = f"{SFTP_RUNTIME_DIR}/vchan-{name}.pid"
+    try:
+        pid = int(Path(pidfile).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if not os.path.exists(f"/proc/{pid}"):
+        return None
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+    except OSError:
+        return None
+    # ``vchan-socket-proxy -m server <domid> <xs-path> <sock>``
+    for i, token in enumerate(cmdline):
+        try:
+            if token == b"server" and i + 1 < len(cmdline):
+                return int(cmdline[i + 1])
+        except (ValueError, IndexError):
+            continue
+    return None
+
+
+def _append_channel_log(message: str) -> None:
+    """Appends a timestamped line to the persistent channel log.
+
+    Best-effort: a write failure never raises. This is the log sink of
+    the module-level channel functions, which run in the root channels
+    helper process that has no MQTT connection (the controller uses the
+    MQTT-based Logger through
+    :func:`SysUsbController._SysUsbController__log_channel_event`).
+    """
+    try:
+        Path(SFTP_CHANNEL_LOG).parent.mkdir(parents=True, exist_ok=True)
+        with open(SFTP_CHANNEL_LOG, "a") as f:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            f.write(f"{ts} {message}\n")
+    except OSError:
+        pass  # best-effort: never break the helper
+
+
+def _acquire_channel_lock(name: str) -> Optional[int]:
+    """Acquires the per-channel lock (blocking).
+
+    The lock file ``{SFTP_RUNTIME_DIR}/vchan-<name>.lock`` serializes the
+    stop/start sequences of concurrent callers of the same channel (the
+    one-shot root channels helper invocations, or the controller
+    threads). The lock is an exclusive :mod:`fcntl` flock on a separate
+    open file description: it blocks until the current holder releases
+    it. A helper killed or crashed while holding it cannot leak the lock
+    — the kernel drops it when its file description closes.
+
+    Returns:
+        The lock file descriptor, or **None** if the lock cannot be
+        acquired (e.g. the runtime directory is missing): the caller
+        then proceeds without the lock, preserving the historical
+        (unserialized) behavior.
+    """
+    try:
+        fd = os.open(
+            f"{SFTP_RUNTIME_DIR}/vchan-{name}.lock",
+            os.O_CREAT | os.O_RDWR,
+            0o644,
+        )
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_channel_lock(fd: Optional[int]) -> None:
+    """Releases the per-channel lock of :func:`_acquire_channel_lock`."""
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _do_stop_sftp_channel(name: str) -> None:
     """Stops the socat bridge and the vchan server of one domain (as root).
 
     Best-effort: a missing pidfile, socket, or wrapper is not an error.
+    The caller is responsible for the per-channel lock.
     """
     subprocess.run(
         [
@@ -413,6 +547,23 @@ def stop_sftp_channel(name: str) -> None:
         pass
 
 
+def stop_sftp_channel(name: str) -> None:
+    """Stops the socat bridge and the vchan server of one domain (as root).
+
+    Serialized by the per-channel lock (see
+    :func:`_acquire_channel_lock`): a stop never interleaves with a
+    start (or another stop) of the same channel; the one-shot channels
+    helper releases the lock at exit.
+
+    Best-effort: a missing pidfile, socket, or wrapper is not an error.
+    """
+    fd = _acquire_channel_lock(name)
+    try:
+        _do_stop_sftp_channel(name)
+    finally:
+        _release_channel_lock(fd)
+
+
 def start_sftp_channel(
     name: str,
     domid: int,
@@ -435,6 +586,15 @@ def start_sftp_channel(
     domain. The children's output (bind failures, sftp session errors) is
     redirected to a per-domain log.
 
+    Serialized by the per-channel lock (see :func:`_acquire_channel_lock`):
+    concurrent starts of the same channel (e.g. the boot double-start
+    race) collapse into one stop/start sequence each, executed in order
+    without interleaving; the one-shot channels helper releases the lock
+    at exit. The liveness is re-checked under the lock after the stop:
+    if the channel is still alive with the requested domid, the start is
+    skipped (logged to the channel log); if it is alive with a different
+    domid, it is stopped again and restarted (re-pin).
+
     The socat UNIX listener is started first: the vchan server connects to
     the socket that socat creates. The SFTP vchan channel data is shared in
     the xenstore namespace /local/domain/system/vchan/<domain>/sftp,
@@ -443,59 +603,76 @@ def start_sftp_channel(
     Raises:
         subprocess.CalledProcessError: if a start-stop-daemon call fails.
     """
-    vchan_sock = f"{SFTP_RUNTIME_DIR}/vchan-{name}.sock"
-    vchan_path = f"/local/domain/system/vchan/{name}/sftp"
-    vchan_log = f"{SFTP_RUNTIME_DIR}/vchan-{name}.log"
+    fd = _acquire_channel_lock(name)
+    try:
+        vchan_sock = f"{SFTP_RUNTIME_DIR}/vchan-{name}.sock"
+        vchan_path = f"/local/domain/system/vchan/{name}/sftp"
+        vchan_log = f"{SFTP_RUNTIME_DIR}/vchan-{name}.log"
 
-    stop_sftp_channel(name)
+        _do_stop_sftp_channel(name)
 
-    # The wrapper keeps the socat EXEC address under the parser's 512-byte
-    # parameter limit (see SANDBOX_WRAPPER_DIR).
-    wrapper = write_sandbox_wrapper(name, bwrap_args(mode, uid, gid, ctx))
+        # Re-check the liveness under the lock: a concurrent caller may
+        # have left a live channel the stop did not take down.
+        if sftp_channel_alive(name):
+            live_domid = channel_vchan_domid(name)
+            if live_domid == domid:
+                _append_channel_log(
+                    f"Channel {name} already alive (domid {domid}), skipping start"
+                )
+                return
+            # Alive but pinned to another domid: stop it again so the
+            # restart re-pins the channel to the requested domid.
+            _do_stop_sftp_channel(name)
 
-    subprocess.run(
-        [
-            "start-stop-daemon",
-            "--start",
-            "--background",
-            "--make-pidfile",
-            "--pidfile",
-            f"{SFTP_RUNTIME_DIR}/socat-{name}.pid",
-            "--stdout",
-            vchan_log,
-            "--stderr",
-            vchan_log,
-            "--exec",
-            "/usr/bin/socat",
-            "--",
-            f"UNIX-LISTEN:{vchan_sock},fork",
-            f'EXEC:"{wrapper}"',
-        ],
-        check=True,
-    )
-    subprocess.run(
-        [
-            "start-stop-daemon",
-            "--start",
-            "--background",
-            "--make-pidfile",
-            "--pidfile",
-            f"{SFTP_RUNTIME_DIR}/vchan-{name}.pid",
-            "--stdout",
-            vchan_log,
-            "--stderr",
-            vchan_log,
-            "--exec",
-            "/usr/bin/vchan-socket-proxy",
-            "--",
-            "-m",
-            "server",
-            str(domid),
-            vchan_path,
-            vchan_sock,
-        ],
-        check=True,
-    )
+        # The wrapper keeps the socat EXEC address under the parser's 512-byte
+        # parameter limit (see SANDBOX_WRAPPER_DIR).
+        wrapper = write_sandbox_wrapper(name, bwrap_args(mode, uid, gid, ctx))
+
+        subprocess.run(
+            [
+                "start-stop-daemon",
+                "--start",
+                "--background",
+                "--make-pidfile",
+                "--pidfile",
+                f"{SFTP_RUNTIME_DIR}/socat-{name}.pid",
+                "--stdout",
+                vchan_log,
+                "--stderr",
+                vchan_log,
+                "--exec",
+                "/usr/bin/socat",
+                "--",
+                f"UNIX-LISTEN:{vchan_sock},fork",
+                f'EXEC:"{wrapper}"',
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "start-stop-daemon",
+                "--start",
+                "--background",
+                "--make-pidfile",
+                "--pidfile",
+                f"{SFTP_RUNTIME_DIR}/vchan-{name}.pid",
+                "--stdout",
+                vchan_log,
+                "--stderr",
+                vchan_log,
+                "--exec",
+                "/usr/bin/vchan-socket-proxy",
+                "--",
+                "-m",
+                "server",
+                str(domid),
+                vchan_path,
+                vchan_sock,
+            ],
+            check=True,
+        )
+    finally:
+        _release_channel_lock(fd)
 
 
 class SysUsbController:
@@ -1088,13 +1265,7 @@ class SysUsbController:
             Logger().warning(message)
         else:
             Logger().info(message)
-        try:
-            Path("/var/log/safecor").mkdir(parents=True, exist_ok=True)
-            with open("/var/log/safecor/direct-mount.log", "a") as f:
-                ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-                f.write(f"{ts} {message}\n")
-        except OSError:
-            pass  # best-effort: never break the controller
+        _append_channel_log(message)
 
     def __read_cached_domid(self, name: str) -> Optional[int]:
         """Reads a domain's domid from the Dom0 convenience cache.
@@ -1525,7 +1696,8 @@ class SysUsbController:
         """Returns True if the vchan server of *name* is alive.
 
         Checks the boot-time liveness verification (socat pidfile, vchan
-        pidfile, and socket) that runs at channel start.
+        pidfile, and socket) that runs at channel start, through the
+        module-level :func:`sftp_channel_alive`.
 
         Args:
             name: Domain name (used to locate pidfiles and socket).
@@ -1534,24 +1706,12 @@ class SysUsbController:
         Returns:
             True if the channel is alive.
         """
-        for kind in ("socat", "vchan"):
-            pidfile = f"{SFTP_RUNTIME_DIR}/{kind}-{name}.pid"
-            try:
-                pid = int(Path(pidfile).read_text().strip())
-            except (OSError, ValueError):
-                return False
-            if not os.path.exists(f"/proc/{pid}"):
-                return False
-        # vchan socket must also exist.
-        sock = f"{SFTP_RUNTIME_DIR}/vchan-{name}.sock"
-        return os.path.exists(sock)
+        return sftp_channel_alive(name)
 
     def __get_channel_domid(self, name: str) -> int | None:
         """Extract the domid from the vchan server process command line.
 
-        Reads the vchan pidfile, then parses ``/proc/<pid>/cmdline``
-        (null-separated tokens) looking for ``vchan-socket-proxy -m
-        server`` and returns the domid argument immediately after ``server``.
+        Module-level implementation in :func:`channel_vchan_domid`.
 
         Returns:
             The domid as an integer, or **None** if the process is gone or
@@ -1559,25 +1719,7 @@ class SysUsbController:
             treated conservatively: the caller will restart the channel
             rather than risk leaving it pinned to a stale domid.
         """
-        pidfile = f"{SFTP_RUNTIME_DIR}/vchan-{name}.pid"
-        try:
-            pid = int(Path(pidfile).read_text().strip())
-        except (OSError, ValueError):
-            return None
-        if not os.path.exists(f"/proc/{pid}"):
-            return None
-        try:
-            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
-        except OSError:
-            return None
-        # ``vchan-socket-proxy -m server <domid> <xs-path> <sock>``
-        for i, token in enumerate(cmdline):
-            try:
-                if token == b"server" and i + 1 < len(cmdline):
-                    return int(cmdline[i + 1])
-            except (ValueError, IndexError):
-                continue
-        return None
+        return channel_vchan_domid(name)
 
     def __shutdown_direct_mount(self) -> None:
         """Publishes the components OFF and stops the SFTP channels (best-effort).
