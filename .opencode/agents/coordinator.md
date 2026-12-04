@@ -51,7 +51,8 @@ Rules:
 5. For security-sensitive changes — authentication/authorization, cryptography, secrets,
    privileges (accounts, sudo, setuid, device access), XEN VM configuration, Alpine
    services or firewall, new entry points, dependency changes — solicit Security for an
-   incremental audit of the diff.
+   incremental audit of the diff. Do not run an audit when the changes only impact the 
+   development environment and not the product.
 6. Before presenting any dependency change to the user, solicit Security to verify
    known CVEs (XSA, Alpine Security Advisories, OSV/PyPI, Qt advisories).
 7. For explicit audit requests (full or partial), solicit Security with a precise
