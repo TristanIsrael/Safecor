@@ -60,6 +60,8 @@ socat connection child (parent of the chain)
 - The sftp-server command line (`/usr/lib/ssh/sftp-server -u 077`) contains no substring `bwrap`, so the `.*bwrap.*`-style reading fails too: the pattern requires `bwrap` at position 0 AND `sftp-server` later in the same command line — no process on sys-usb satisfies that.
 - Therefore A3 (stale snapshot after replug) occurs in **both** worlds: pkill absent on the image (silent no-op, `2>/dev/null` hides rc 127) and pkill present (zero matches). Whether busybox-applet `pkill` accepts the ERE is immaterial. The busybox-presence question needs **no runtime guard** in the fix because the fix does not use pkill at all.
 
+  **Run-23 addendum (F23-1, 2026-12-04)**: the deployed image (saphir, Alpine 3.24) has **both** applets — `which pkill` → `/usr/bin/pkill`, `which pgrep` → `/usr/bin/pgrep` (run-23 §1) — so the two worlds above resolve to the second one: pkill **present**, zero matches. The old hook's no-op was the anchored pattern alone, not the applet's absence. The `/proc`-scan mechanism stands as specified: exact token comparison, no regex dialect, testable without the applet.
+
 ### 1.3 Full causal chain of A3
 
 1. Replug → kernel `remove` uevent → script umounts `$MOUNT_POINT`. Live sandbox sessions hold the vfat mount **busy**: each session's sandbox recursively bind-mounted `/media/usb` (see 1.5), and a bind-mount clone in another mount namespace holds the source mount's refcount → `umount` fails `EBUSY` (error text lands in `udev.log` via `2>&1`, but no session is ever killed to release it).
@@ -202,7 +204,9 @@ is_sftp_proc() {
 # Tear down every sandboxed sftp session: SIGTERM, 1 s, SIGKILL the survivors.
 # ESRCH-tolerant (a session may die between scan and kill). Logs every pid
 # and every round. No pkill: the old anchored pattern never matched (see
-# issue) and the pkill binary's presence on the image was never verified.
+# issue) and the pkill binary's presence on the image was never verified
+# at the time (run-23 later verified both applets present — the no-op was
+# the anchored pattern alone, see §1.2 addendum).
 kill_sessions() {
     term_pids=""
     for d in "$PROC_DIR"/[0-9]*; do
