@@ -437,6 +437,15 @@ class DirectMountManager:
             return
         if self.__component_state == ComponentState.OFF:
             return
+        # Unmount any residual mount before the remount: sshfs unmounts
+        # itself on a clean exit, but a killed sshfs (an operator
+        # intervention, or any future kill path) leaves the FUSE mount in
+        # place, and the remount would stack on it (issue #280: with no
+        # in-place reconnect, every session loss is a process death that
+        # funnels through this watchdog). Best-effort and fast when the
+        # mount is already gone.
+        self.__unmount()
+        self.__sshfs_process = None
         self.__log("warning", "the sshfs process terminated, remounting")
         self.__mounted = False
         self.__work_event.set()
@@ -718,13 +727,21 @@ class DirectMountManager:
     def __sshfs_opts(self) -> str:
         """The sshfs options of the direct mount.
 
-        reconnect: re-establish the SFTP session on connection loss, so
-        the mount heals itself when the channel drops (complements the
-        watchdog).
+        No ``reconnect`` (issue #280): the SFTP session's lifetime is tied
+        to the sshfs process's lifetime. A session loss (the sys-usb mdev
+        hook kills the server-side sessions on every USB event, or the
+        channel drops) breaks the transport, sshfs exits, and the watchdog
+        remounts against a fresh session. The in-process ``reconnect``
+        option proved worse than the break: on a USB replug the channel
+        identity is unchanged, the reconnect re-dials the session, but the
+        in-flight FUSE requests are never re-queued and the mount
+        deadlocks until the domain is restarted (run 23, finding F23-2:
+        3/3 replugs, both business DomUs, each recovered only by a
+        restart).
         """
         opts = (
             f"ssh_command={VCHAN_SFTP_SCRIPT_PATH},"
-            "noexec,nosuid,nodev,default_permissions,max_read=131072,reconnect"
+            "noexec,nosuid,nodev,default_permissions,max_read=131072"
         )
         if self.__mount_mode == MountMode.RO:
             opts += ",ro"

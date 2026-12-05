@@ -123,8 +123,9 @@ is_mounted() {
 }
 
 # Kill the sessions first (their recursive bind mounts hold the disk mount
-# busy), then umount; retry 3x because a reconnecting client may re-spawn a
-# session between the kill and the umount. Never `umount -l` (a lazy umount
+# busy), then umount; retry 3x because a client may re-spawn a session
+# between the kill and the umount (the DomU watchdog remounts the sshfs
+# on session death and dials in again). Never `umount -l` (a lazy umount
 # would keep the stale superblock alive, so the next "add" would stack a
 # second mount on the same point). Returns 0 on success.
 umount_with_retry() {
@@ -150,8 +151,10 @@ umount_with_retry() {
 
 # Mount the disk on $MOUNT_POINT (branch ADD).
 # The mount must complete before the session refresh at the end of the
-# script, so that reconnecting clients land on a snapshot that contains
-# the new mount.
+# script, so that the clients' fresh sessions land on a snapshot that
+# contains the new mount (the refresh kill breaks the transport, the sshfs
+# exits — no in-process reconnect, issue #280 — and the DomU watchdog
+# remounts into the fresh sandbox).
 mount_disk() {
     # Stale cleanup: a previous remove may have failed to unmount (the
     # sessions' bind mounts kept the disk busy). Unmount the stale mount
@@ -233,11 +236,12 @@ fi
 # session spawn, so an existing session does not see the new (or gone)
 # disk mount; the sandbox's recursive bind of /media/usb also keeps the
 # disk mount busy, which is what made the umount fail EBUSY on unplug.
-# Killing the sessions (1) makes the clients' sshfs (reconnect option)
-# reconnect into fresh sandboxes with a current snapshot, and (2) releases
-# the disk mount. For "add", the refresh runs after the mount so the
-# reconnect lands on the new disk; for "remove", it is a cheap no-op
-# unless a client reconnected during the umount window.
+# Killing the sessions (1) breaks the clients' SFTP transport: the sshfs
+# exits (no in-process reconnect option — issue #280) and each DomU's
+# DirectMountManager watchdog remounts into a fresh sandbox with a current
+# snapshot, and (2) releases the disk mount. For "add", the refresh runs
+# after the mount so the remount lands on the new disk; for "remove", it
+# is a cheap no-op unless a client remounted during the umount window.
 #
 # The old implementation ended with an anchored process kill matching
 # `^bwrap.*sftp-server`, which could never match: the command line starts

@@ -248,8 +248,9 @@ is_mounted() {
 }
 
 # Kill the sessions first (their recursive bind mounts hold the disk mount
-# busy), then umount; retry 3x because a reconnecting client may re-spawn a
-# session between the kill and the umount. Never `umount -l` (see branch
+# busy), then umount; retry 3x because a client may re-spawn a session
+# between the kill and the umount (the DomU watchdog remounts the sshfs
+# on session death and dials in again). Never `umount -l` (see branch
 # REMOVE). Returns 0 on success.
 umount_with_retry() {
     mp=$1
@@ -280,6 +281,8 @@ umount_with_retry() {
 ---
 
 ## 4. AV-side (sshfs client) end-to-end verification — **no client change required**
+
+> **SUPERSEDED (2026-12-05, run 23 — finding F23-2)**: the "no client change required" conclusion of this section is **wrong**. Item 2's in-place `reconnect` demonstrably fails on a USB replug: the channel identity is unchanged (run-23 §2 negative control — the sftp xenstore nodes are byte-identical), so the client's `channel_identity_action` returns `"same"` and the identity monitor stays silent; the `reconnect` option re-dials the SFTP session in-process, but the in-flight FUSE requests are **never re-queued** — the first I/O after every replug deadlocked on both business DomUs (3/3 replugs, recovered only by a DomU restart). Item 6's path (sshfs process death → watchdog remount) is the only one that heals: run 23 §3 showed it fire on every sys-usb restart and heal cleanly. **Issue #280 removes the `reconnect` option** so every session loss is a sshfs process death that funnels through the watchdog — see [sshfs-replug-deadlock design note](../sshfs-replug-deadlock/design-note.md). The rest of this section (items 1, 3, 4, 5 — the server-side chain and the channel-identity decoupling) remains accurate.
 
 Verified against `_direct_mount_manager.py` (sshfs opts L718–731, `__mount` L758–800, watchdog L431–442, `channel_identity_action` L66–121, identity monitor L447–572).
 
@@ -338,7 +341,7 @@ Rationale for location: the emulator suite is the appliance-level test surface (
 1. Replug a USB disk; capture `tail -f /var/log/safecor/udev.log` timeline: refresh rounds (pids, TERM/KILL), umount rc, mount rc, rmdir rc.
 2. Premise evidence: `which pkill || echo "pkill absent"`, `bwrap --version`.
 3. Fresh-session snapshot evidence: from the sftp-server pid of a **new** session, `cat /proc/<pid>/mountinfo | grep -F media` — confirm the vfat entry is present (confirms the deployed bwrap's recursive-bind behavior, §1.5).
-4. AV state before/after: `mount | grep sshfs` (same sshfs pid — reconnect in-process, no restart) and an `ls` of the mounted disk showing the **new** disk's content.
+4. AV state before/after: `mount | grep sshfs` and an `ls` of the mounted disk showing the **new** disk's content. *Superseded expectation (issue #280, 2026-12-05)*: the original wording expected the same sshfs pid (in-process reconnect, no restart); run 23 showed that path deadlocks (F23-2) and #280 removed `reconnect` — the expectation is now the **opposite**: the sshfs pid **changes** (a watchdog remount), within ~15 s of the replug and without a DomU restart.
 5. **A3 acceptance**: new disk content visible on the AV **within 15 s of replug, without restarting sys-usb** (previously required a full sys-usb restart).
 6. Regression: plug/unplug twice in a row; two disks with distinct labels; verify no cross-kill of unrelated processes (process list diff before/after) and that the debug tty tunnel (create-tty-tunnel.sh) is unaffected.
 

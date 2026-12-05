@@ -328,6 +328,9 @@ class TestWatchdog(DirectMountManagerBase):
         m._DirectMountManager__mounted = mounted
         proc = MagicMock()
         m._DirectMountManager__sshfs_process = proc
+        # The watchdog unmounts any residual mount before the remount
+        # (issue #280); keep it from running fusermount for real.
+        m._DirectMountManager__unmount = MagicMock()
         m._DirectMountManager__work_event.clear()
         return m, proc
 
@@ -335,6 +338,8 @@ class TestWatchdog(DirectMountManagerBase):
         m, proc = self._setup(ComponentState.READY)
         m._DirectMountManager__watchdog()
         proc.wait.assert_called_once()
+        m._DirectMountManager__unmount.assert_called_once()
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
         self.assertFalse(m._DirectMountManager__mounted)
         self.assertTrue(m._DirectMountManager__work_event.is_set())
 
@@ -342,18 +347,21 @@ class TestWatchdog(DirectMountManagerBase):
         m, proc = self._setup(ComponentState.OFF)
         m._DirectMountManager__watchdog()
         proc.wait.assert_called_once()
+        m._DirectMountManager__unmount.assert_not_called()
         self.assertTrue(m._DirectMountManager__mounted)
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
     def test_no_remount_when_disabled(self):
         m, proc = self._setup(ComponentState.READY, disabled=True)
         m._DirectMountManager__watchdog()
+        m._DirectMountManager__unmount.assert_not_called()
         self.assertTrue(m._DirectMountManager__mounted)
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
     def test_no_remount_when_stopped(self):
         m, proc = self._setup(ComponentState.READY, running=False)
         m._DirectMountManager__watchdog()
+        m._DirectMountManager__unmount.assert_not_called()
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
     def test_no_process_is_noop(self):
@@ -377,9 +385,16 @@ class TestSshfsOpts(DirectMountManagerBase):
             "nodev",
             "default_permissions",
             "max_read=131072",
-            "reconnect",
         ):
             self.assertIn(expected, opts.split(","))
+
+    def test_no_reconnect_option(self):
+        # Regression guard (issue #280): the in-process reconnect left
+        # the in-flight FUSE requests stranded after a USB replug and
+        # deadlocked the mount until a domain restart. Session losses
+        # must funnel through the watchdog instead.
+        self.assertNotIn("reconnect", self._opts(MountMode.RW).split(","))
+        self.assertNotIn("reconnect", self._opts(MountMode.RO).split(","))
 
     def test_rw_has_no_ro(self):
         self.assertNotIn("ro", self._opts(MountMode.RW).split(","))
