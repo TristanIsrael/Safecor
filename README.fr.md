@@ -87,7 +87,7 @@ Le fichier de [la clé publique](https://alefbet.net/github/safecor/safecor.rsa.
 | v3.21 | ![Fonctionnel](https://img.shields.io/badge/Fonctionnel-109900) | |
 | v3.22 | ![Non testé](https://img.shields.io/badge/Non_testé-ffa500) | |
 | v3.23 | ![Non testé](https://img.shields.io/badge/Non_testé-ffa500) | |
-| v3.24 | ![Non testé](https://img.shields.io/badge/Non_testé-ffa500) | ![En cours](https://img.shields.io/badge/En_cours-303099)<br/>Note : Grub 2.14 est buggé en `multiboot2`. Nécessite un downgrade en 2.12. |
+| v3.24 | ![Non testé](https://img.shields.io/badge/Non_testé-ffa500) | ![En cours](https://img.shields.io/badge/Fonctionnel-109900)<br/>Note : Grub 2.14 est buggé en `multiboot2`. Nécessite un downgrade en 2.12. |
 
 ## 🏁 Première utilisation
 
