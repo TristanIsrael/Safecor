@@ -13,6 +13,7 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import errno
 import time
 from enum import Enum
 from threading import Thread
@@ -56,6 +57,14 @@ class XenStore:
     #: Backoff (seconds) after a ``read_watch`` failure, before the watches
     #: are resynchronized and the loop retries.
     __READ_WATCH_BACKOFF = 0.5
+    #: Sliding window (seconds) in which the deaths of the connection are
+    #: counted before the monitor gives up and suspends itself.
+    __DEATH_WINDOW = 60.0
+    #: Connection deaths within the window that trigger a give-up.
+    __DEATH_MAX = 3
+    #: Seconds the monitor is suspended between a give-up and its re-arm
+    #: (a fresh connection and a resynchronization of the watches).
+    __DEATH_SUSPEND = 30.0
 
     def __init__(self):
         self.__xs = xapi.xs()
@@ -64,6 +73,11 @@ class XenStore:
         self.__watches: dict = {}
         self.__monitoring_running = False
         self.__can_run = False
+        # Give-up notification (see monitor's on_dead): invoked on the
+        # reader thread when the monitor gives up — after a run of dead
+        # connections (before the suspension) or when the loop ends
+        # after a run of consecutive read_watch failures.
+        self.__on_dead: Optional[Callable[[], None]] = None
         # Tokens whose latest error has already been reported at error
         # level: while a token is in this set, its subsequent errors are
         # logged at debug level at most (cleared on a successful dispatch).
@@ -173,6 +187,7 @@ class XenStore:
         key: str,
         token: str,
         callback: Callable[[Optional[str]], None],
+        on_dead: Optional[Callable[[], None]] = None,
     ) -> None:
         """Watches a key and invokes *callback* on every change.
 
@@ -203,6 +218,21 @@ class XenStore:
         once per token at error level and the watch of the token is
         resynchronized, so monitoring continues.
 
+        The monitor also survives the death of its XenStore connection: a
+        ``read_watch`` failure with EBADF or EINVAL (the XenStore process
+        restarted, or the kernel channel was torn down — e.g. during the
+        boot cascade of issue #280) rebuilds the connection in place (a
+        fresh ``xs()`` handle, the watches resynchronized) and the loop
+        continues.  When the connection dies 3 times within 60 s, the
+        monitor gives up: *on_dead* (if given) is invoked once on the
+        reader thread, the loop is suspended for 30 s and re-arms (fresh
+        connection + resync); every following give-up repeats the cycle.
+        A failing rebuild (the XenStore service is still down) suspends
+        the loop for the same duration before retrying.  Callers that
+        own the registration can use *on_dead* to resynchronize their own
+        state (and re-register on a fresh instance): the invocation runs
+        on the reader thread and must be fast (flag-only).
+
         Args:
             domain_name: The domain alias (see :class:`XsDomain`) or name
                 (see :meth:`read`).
@@ -211,11 +241,16 @@ class XenStore:
                 events back to *callback*).
             callback: Invoked with the current key value (``str``) or
                 ``None`` (key absent).
+            on_dead: Invoked once on the reader thread when the monitor
+                gives up (see above); ``None`` (the default) disables the
+                notification.
         """
 
         key_path = f"/local/domain/{self.__get_domain_id(domain_name)}/{key}"
         parent_path = key_path.rsplit("/", 1)[0] or "/"
         self.__watches[token] = (callback, key_path, parent_path)
+        if on_dead is not None:
+            self.__on_dead = on_dead
         self.__sync_watches(token)
 
         if not self.__monitoring_running:
@@ -240,23 +275,41 @@ class XenStore:
         A missing key is not an error: the callback is invoked with
         ``None`` and the monitoring continues.
 
-        Failures are never silent: a failing ``read_watch`` is logged with
-        its error detail, the watches are resynchronized and the loop
-        retries after a short backoff (the thread gives up only after a run
-        of consecutive failures or when ``stop()`` is called); a failing
-        dispatch is logged once per token at error level (subsequent errors
-        for the same token at debug level) and the watch of the token is
-        resynchronized.
+        Failures are never silent: a failing ``read_watch`` is logged
+        with its error detail, the watches are resynchronized and the
+        loop retries after a short backoff (the thread gives up only
+        after a run of consecutive failures or when ``stop()`` is
+        called); a failing dispatch is logged once per token at error
+        level (subsequent errors for the same token at debug level) and
+        the watch of the token is resynchronized.  A give-up always
+        notifies the ``on_dead`` callback (if any), so a caller that
+        owns the registration can resynchronize its own state.
+
+        A dead connection (a ``read_watch`` failure with EBADF or
+        EINVAL) is recovered in place instead of being given up on
+        (issue #280): a fresh ``xs()`` handle is opened and the watches
+        are resynchronized on it.  When the connection dies 3 times
+        within 60 s, the monitor gives up: the ``on_dead`` callback is
+        invoked once, the loop is suspended for 30 s and re-arms (fresh
+        connection + resync), repeated for every following give-up.
         """
 
         self.__monitoring_running = True
         logger = SysLogger("XenStore")
         read_watch_failures = 0
+        death_times: list[float] = []
 
         while self.__can_run:
             try:
                 path, token = self.__xs.read_watch()
             except Exception as exc:
+                if self.__is_dead_handle(exc):
+                    # A dead connection: recover it in place (a give-up
+                    # suspends the loop first).
+                    read_watch_failures = 0
+                    if not self.__recover_dead_handle(logger, exc, death_times):
+                        break
+                    continue
                 read_watch_failures += 1
                 if read_watch_failures >= self.__READ_WATCH_MAX_FAILURES:
                     logger.error(
@@ -264,6 +317,7 @@ class XenStore:
                         f"consecutive times (last error: {exc!r}); giving up "
                         f"on the monitor thread"
                     )
+                    self.__notify_on_dead(logger)
                     break
                 logger.error(
                     f"XenStore read_watch failed ({exc!r}); backing off and "
@@ -308,6 +362,145 @@ class XenStore:
                     self.__log_token_error(
                         token, f"Resynchronizing the watch failed: {sync_exc!r}"
                     )
+
+    @staticmethod
+    def __is_dead_handle(exc: Exception) -> bool:
+        """True when *exc* identifies a dead XenStore connection.
+
+        A ``read_watch`` on a handle whose connection was lost (the
+        XenStore process restarted, the kernel channel torn down) fails
+        with EBADF or EINVAL; other errors (a transient E2BIG at boot,
+        ...) go through the regular backoff path.
+        """
+
+        return isinstance(exc, OSError) and exc.errno in (
+            errno.EBADF,
+            errno.EINVAL,
+        )
+
+    def __recover_dead_handle(
+        self, logger: SysLogger, exc: Exception, death_times: list[float]
+    ) -> bool:
+        """Recovers from a dead connection (issue #280).
+
+        The death is tracked in a sliding window: when 3 deaths fall
+        within 60 s, the monitor gives up — the ``on_dead`` callback
+        (if any) is invoked once, the loop is suspended for 30 s and the
+        window is reset.  The connection is then rebuilt (a fresh
+        ``xs()`` handle, the watches resynchronized); a failing rebuild
+        (the XenStore service is still down) suspends the loop for the
+        same duration before the retry.
+
+        Args:
+            logger: The instance's logger.
+            exc: The ``read_watch`` error that identified the dead
+                connection.
+            death_times: The sliding window of death timestamps (pruned
+                in place).
+
+        Returns:
+            True when the loop must continue, False when it must end
+            (stop() during a suspension).
+        """
+
+        now = self.__now()
+        logger.error(
+            f"the XenStore connection is dead ({exc!r}); rebuilding it "
+            f"and resynchronizing the watches"
+        )
+        death_times.append(now)
+        cutoff = now - self.__DEATH_WINDOW
+        death_times[:] = [t for t in death_times if t > cutoff]
+
+        if len(death_times) >= self.__DEATH_MAX:
+            logger.error(
+                f"the XenStore connection died {len(death_times)} times in "
+                f"{self.__DEATH_WINDOW:.0f} s; giving up, suspending the "
+                f"monitor for {self.__DEATH_SUSPEND:.0f} s"
+            )
+            self.__notify_on_dead(logger)
+            if not self.__suspend():
+                return False
+            # A re-arm starts a fresh death window.
+            death_times.clear()
+
+        if not self.__rebuild(logger):
+            logger.error(
+                "the XenStore connection could not be rebuilt; suspending "
+                f"the monitor for {self.__DEATH_SUSPEND:.0f} s"
+            )
+            if not self.__suspend():
+                return False
+        return True
+
+    def __rebuild(self, logger: SysLogger) -> bool:
+        """Opens a fresh XenStore connection and resynchronizes the watches.
+
+        Runs on the reader thread: this instance's connection is owned
+        by its reader (M-1), the caller of :meth:`monitor` never re-reads
+        it after the reader thread started.  The dead handle is closed
+        after the swap (best effort — SEC-106: it holds a socket fd).
+
+        Args:
+            logger: The instance's logger.
+
+        Returns:
+            True when the connection is usable, False when it could not
+            be opened (the XenStore service is not there yet).
+        """
+
+        old = self.__xs
+        try:
+            self.__xs = xapi.xs()
+        except Exception as exc:
+            logger.error(f"opening the XenStore connection failed: {exc!r}")
+            return False
+        # Close the dead handle (best effort: a failing close must not
+        # abort the recovery).
+        try:
+            old.close()
+        except Exception:
+            pass
+        # Best effort: a failing resync is logged per token, not fatal.
+        self.__resync_all_watches()
+        return True
+
+    def __suspend(self) -> bool:
+        """Suspends the reader loop for ``__DEATH_SUSPEND`` seconds.
+
+        The suspension is interrupted by ``stop()``: when it is called
+        while the loop is suspended, the loop ends (no re-arm).
+
+        Returns:
+            True when the loop must continue, False when ``stop()`` was
+            called during the suspension.
+        """
+
+        remaining = self.__DEATH_SUSPEND
+        while remaining > 0 and self.__can_run:
+            time.sleep(min(0.5, remaining))
+            remaining -= 0.5
+        return self.__can_run
+
+    def __notify_on_dead(self, logger: SysLogger) -> None:
+        """Invokes the give-up callback (if any), guarded.
+
+        The callback runs on the reader thread and must be fast
+        (flag-only): a failure is logged, not fatal — the give-up
+        proceeds either way.
+        """
+
+        if self.__on_dead is None:
+            return
+        try:
+            self.__on_dead()
+        except Exception as exc:
+            logger.error(f"the monitor on_dead callback failed: {exc!r}")
+
+    def __now(self) -> float:
+        """The current time in seconds (isolated for the unit tests)."""
+
+        return time.time()
 
     def __sync_watches(self, token: str) -> None:
         """(Re)attaches the watch of *token* to the right node.

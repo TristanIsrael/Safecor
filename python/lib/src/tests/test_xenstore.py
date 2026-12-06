@@ -13,6 +13,7 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import errno
 import sys
 import threading
 import time
@@ -498,6 +499,335 @@ class TestMonitorResilience(XenStoreTestCase):
             self.assertIn("Reattaching the watch failed", error_msgs[0])
             # The suppression state is set for the failing token.
             self.assertEqual(self.xs._XenStore__tokens_in_error, {"tok"})
+        self.xs.stop()
+
+
+class TestMonitorDeadConnectionRecovery(XenStoreTestCase):
+    """Recovery of the watch reader loop from a dead connection
+    (issue #280, run 24 finding F24-2: the boot cascade E2BIG -> EBADF
+    -> EINVAL used to end the monitor silently).
+
+    A ``read_watch`` failure with EBADF or EINVAL identifies a dead
+    XenStore connection (the XenStore process restarted, the kernel
+    channel torn down): the handle is rebuilt in place and the watches
+    resynchronized — the monitor survives.  Three deaths within 60 s
+    make the monitor give up: the ``on_dead`` callback is invoked once,
+    the loop is suspended (30 s, patched down here) and re-armed; a
+    ``stop()`` during the suspension ends the loop without re-arming.
+    """
+
+    SUSPEND_ATTR = "_XenStore__DEATH_SUSPEND"
+    NOW_ATTR = "_XenStore__now"
+    BACKOFF_ATTR = "_XenStore__READ_WATCH_BACKOFF"
+
+    def _dead_read_watch(self, count: int, errno_val: int) -> dict:
+        """Wraps the fake read_watch: *count* dead-handle failures
+        (OSError with *errno_val*), then the original.  Returns the
+        shared state dict (``state["deaths"]``)."""
+        original_read_watch = self.fake.read_watch
+        state = {"deaths": 0}
+
+        def dead_read_watch():
+            if state["deaths"] < count:
+                state["deaths"] += 1
+                raise OSError(errno_val, "dead connection")
+            return original_read_watch()
+
+        self.fake.read_watch = dead_read_watch
+        return state
+
+    def test_dead_handle_rebuilds_and_keeps_monitoring(self):
+        """An EBADF read_watch rebuilds the connection, resynchronizes
+        the watches and keeps dispatching (no give-up, no suspension)."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        original_watch = self.fake.watch
+        watch_calls = []
+        state = self._dead_read_watch(1, errno.EBADF)
+
+        def counting_watch(path, token):
+            watch_calls.append((path, token))
+            original_watch(path, token)
+
+        self.fake.watch = counting_watch
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+            )
+            deadline = time.time() + 2.0
+            while state["deaths"] < 1 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 1)
+
+            # A fresh handle was opened (the initial one + the rebuild).
+            self.assertGreaterEqual(xs_mod.xapi.xs.call_count, 2)
+            # The watches were resynchronized after the rebuild.
+            self.assertGreaterEqual(len(watch_calls), 2)
+
+            # The monitor survived: the next event is still dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+
+            # No give-up: a rebuild was logged, no suspension.
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("rebuilding" in m for m in error_msgs))
+            self.assertFalse(any("susp" in m.lower() for m in error_msgs))
+        self.xs.stop()
+
+    def test_rebuild_closes_the_dead_handle(self):
+        """SEC-106: the dead handle holds the XenStore socket fd: it is
+        closed after the swap, otherwise every connection death leaks
+        one file descriptor."""
+        old = self.xs._XenStore__xs
+        closed = []
+        old.close = lambda: closed.append(1)
+        new = FakeXS()
+        xs_mod.xapi.xs.return_value = new
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            ok = self.xs._XenStore__rebuild(logger_cls.return_value)
+        self.assertTrue(ok)
+        self.assertIs(self.xs._XenStore__xs, new)
+        self.assertEqual(closed, [1])
+
+    def test_rebuild_survives_a_failing_close(self):
+        """SEC-106: a failing close is best effort — it must not abort
+        the recovery (the new handle is kept, the rebuild succeeded)."""
+        old = self.xs._XenStore__xs
+
+        def broken_close():
+            raise OSError("close failed")
+
+        old.close = broken_close
+        new = FakeXS()
+        xs_mod.xapi.xs.return_value = new
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            ok = self.xs._XenStore__rebuild(logger_cls.return_value)
+        self.assertTrue(ok)
+        self.assertIs(self.xs._XenStore__xs, new)
+
+    def test_single_einval_death_does_not_notify_on_dead(self):
+        """A single death (EINVAL) rebuilds the connection: the on_dead
+        callback is not invoked (no give-up) and the monitor keeps
+        dispatching."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        dead_calls = []
+        state = self._dead_read_watch(1, errno.EINVAL)
+
+        self.xs.monitor(
+            "system",
+            "debug_on",
+            "tok",
+            lambda v: (received.append(v), event.set()),
+            on_dead=lambda: dead_calls.append(1),
+        )
+        deadline = time.time() + 2.0
+        while state["deaths"] < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(state["deaths"], 1)
+
+        self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+        self._wait_for_event(event)
+        self.assertEqual(received, ["1"])
+        self.assertEqual(dead_calls, [])
+        self.xs.stop()
+
+    def test_three_deaths_in_window_give_up_notify_and_rearm(self):
+        """Three deaths within the window: the monitor gives up —
+        on_dead is invoked exactly once, the loop is suspended and
+        re-armed; the next event is still dispatched."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        on_dead_event = threading.Event()
+        dead_calls = []
+        state = self._dead_read_watch(3, errno.EINVAL)
+
+        def on_dead():
+            dead_calls.append(1)
+            on_dead_event.set()
+
+        with (
+            mock.patch.object(xs_mod.XenStore, self.SUSPEND_ATTR, 0.05),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+                on_dead=on_dead,
+            )
+            deadline = time.time() + 3.0
+            while not on_dead_event.wait(0.05) and time.time() < deadline:
+                pass
+            self.assertTrue(on_dead_event.is_set(), "on_dead not invoked")
+            # The give-up fired on the third death within the window.
+            self.assertEqual(state["deaths"], 3)
+
+            # The monitor re-armed: the next event is still dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("giving up" in m for m in error_msgs))
+        # on_dead exactly once (one give-up episode).
+        self.assertEqual(len(dead_calls), 1)
+        self.xs.stop()
+
+    def test_death_window_prunes_old_deaths(self):
+        """Deaths spread over more than the window do not accumulate:
+        with a controlled clock (t=0, t=100, t=101) only two of the
+        three deaths fall within 60 s — no give-up, no on_dead."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        dead_calls = []
+        state = self._dead_read_watch(3, errno.EBADF)
+        times = iter([0.0, 100.0, 101.0])
+
+        with (
+            mock.patch.object(
+                xs_mod.XenStore, self.NOW_ATTR, lambda self: next(times, 101.0)
+            ),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+                on_dead=lambda: dead_calls.append(1),
+            )
+            deadline = time.time() + 2.0
+            while state["deaths"] < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 3)
+
+            # No give-up: the monitor kept working.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertFalse(any("giving up" in m for m in error_msgs))
+        self.assertEqual(dead_calls, [])
+        self.xs.stop()
+
+    def test_stop_during_death_suspension_ends_loop(self):
+        """A stop() during the give-up suspension ends the loop without
+        re-arming: subsequent events are not dispatched."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        state = self._dead_read_watch(3, errno.EINVAL)
+        original_read_watch = self.fake.read_watch
+
+        def dead_read_watch():
+            if state["deaths"] < 3:
+                state["deaths"] += 1
+                if state["deaths"] == 3:
+                    # stop() during the suspension that follows.
+                    threading.Timer(0.05, self.xs.stop).start()
+                raise OSError(errno.EINVAL, "dead connection")
+            return original_read_watch()
+
+        self.fake.read_watch = dead_read_watch
+        with (
+            mock.patch.object(xs_mod.XenStore, self.SUSPEND_ATTR, 0.2),
+            mock.patch.object(xs_mod, "SysLogger"),
+        ):
+            self.xs.monitor("system", "debug_on", "tok", received.append)
+            deadline = time.time() + 2.0
+            while state["deaths"] < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            # The suspension (0.2 s) must end with the loop gone.
+            time.sleep(0.7)
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            time.sleep(0.2)
+            self.assertEqual(received, [])
+        self.xs.stop()
+
+    def test_on_dead_failure_does_not_kill_monitor(self):
+        """A raising on_dead callback is logged, not fatal: the give-up
+        proceeds (suspension + re-arm) and the monitor keeps
+        dispatching."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        state = self._dead_read_watch(3, errno.EBADF)
+
+        def bad_on_dead():
+            raise RuntimeError("boom")
+
+        with (
+            mock.patch.object(xs_mod.XenStore, self.SUSPEND_ATTR, 0.05),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+                on_dead=bad_on_dead,
+            )
+            deadline = time.time() + 3.0
+            while state["deaths"] < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 3)
+            time.sleep(0.1)  # let the suspension + re-arm finish
+
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("on_dead callback failed" in m for m in error_msgs))
+        self.xs.stop()
+
+    def test_max_failures_give_up_notifies_on_dead(self):
+        """The regular max-failures give-up (a run of non-dead
+        read_watch failures) also notifies on_dead once, then ends the
+        loop."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        dead_calls = []
+        original_read_watch = self.fake.read_watch
+        state = {"failures": 0}
+
+        def failing_read_watch():
+            if state["failures"] < 5:
+                state["failures"] += 1
+                raise OSError(errno.E2BIG, "Argument list too long")
+            return original_read_watch()
+
+        self.fake.read_watch = failing_read_watch
+        with (
+            mock.patch.object(xs_mod.XenStore, self.BACKOFF_ATTR, 0.01),
+            mock.patch.object(xs_mod, "SysLogger"),
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                received.append,
+                on_dead=lambda: dead_calls.append(1),
+            )
+            deadline = time.time() + 2.0
+            while state["failures"] < 5 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["failures"], 5)
+            time.sleep(0.1)
+
+            # The loop is gone: the event is not dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            time.sleep(0.2)
+            self.assertEqual(received, [])
+            self.assertEqual(len(dead_calls), 1)
         self.xs.stop()
 
 
