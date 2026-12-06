@@ -2,9 +2,9 @@
 
 > **Scope**: the `vchan-socket-proxy` servers on Dom0 that bridge every DomU's PV channels (msg, input, tty, sftp) to local UNIX sockets.
 >
-> **Last updated**: 2026-12-01
+> **Last updated**: 2026-12-06
 >
-> **Main artifacts**: `create-vchan-tunnels.py` (Dom0, discovery loop), the `vchan-socket-proxy` servers, `99-safecor.rules` (udev), the `safecor-vchan-tunnels` initd.
+> **Main artifacts**: `create-vchan-tunnels.py` (Dom0, discovery loop), the `vchan-socket-proxy` servers, `99-safecor.rules` (udev), the `safecor-vchan-tunnels` initd, the `supervise-vchan-input` service (DomU, `safecor-domu-base`).
 
 ## What it does
 
@@ -77,6 +77,67 @@ The xenstore **subtree** ACLs are granted by `set-xenstore-permissions.sh`
 
 - The servers' standard error is logged in `/var/log/safecor/vchan-servers.log`.
 - A server that exits is reaped and restarted by the discovery loop.
+
+### Establishment supervision (issue #280)
+
+The discovery loop supervises the **`msg`** and **`input`** servers for a
+connected UNIX client (the `tty` channel is deliberately **not** supervised
+and keeps its exact behavior — its consumer is a debug tool):
+
+- **Establishment signal**: a server is *established* when it holds a
+  connected UNIX stream fd. Detection is a pure read of
+  `/proc/net/unix` + `/proc/<pid>/fd`: a socket entry of type `0001`
+  (SOCK_STREAM) and state `03` (SS_CONNECTED) whose inode appears in the
+  server's fd table. The parse of `/proc/net/unix` is anchored from the
+  right (the optional Path may contain spaces; the Inode column is
+  decimal on kernel 6.x). A listening server alone shows state `01`
+  (SS_UNCONNECTED) and is **not** established.
+- **Never established** — a server with no connected client for **60 s**
+  (its client may simply be absent: the DomU has not started its client
+  yet) gets a one-shot **warning**; no action, the server is healthy.
+- **Client lost** — a server that was established at least once and lost
+  its client for more than **300 s** is **stopped and recreated**, so the
+  DomU's reconnection lands on a clean server (a client that connected
+  and vanished can leave the server in a state that does not guarantee a
+  fresh vchan connection).
+
+The policy is a pure function (`supervision_decision(server_states, now)`)
+unit-tested without `/proc`; the per-server state (`started_at`,
+`ever_established`, `last_established_at`, `warned`) is reset when the
+server process restarts.
+
+> **Assumption to confirm on the appliance (security audit O2)**: when
+> the vchan channel is destroyed (the DomU is stopped or destroyed), the
+> `vchan-socket-proxy` server **exits** — the "a server that exits is
+> reaped and restarted" path above relies on it. If a server ever
+> survives its vchan close, the *Client lost* rule recreates it after
+> 300 s instead: self-healing still holds, delayed.
+
+### DomU-side input client supervision (issue #280)
+
+The DomU side is covered by the **`supervise-vchan-input`** service
+(`safecor-domu-base`, sys-usb only): a pure-shell loop with a 15 s period
+that
+
+- restarts the input `vchan-socket-proxy` client when it is not running
+  (covers a startup failure in `setup-vchan.sh` and any later death),
+  with the **exact invocation** of `setup-vchan.sh` (same pidfile,
+  same arguments, same user);
+- kills and restarts it when it is *hung*: an open `/dev/xen/xenbus` fd
+  but **no** `/dev/xen/gntdev` or `/dev/xen/evtchn` fd for **60 s**
+  (the vchan connection can never complete in that state; the stale
+  bound socket file is removed before the restart);
+- gives up after **3 restarts in a boot**, logging a `user.crit` message
+  — a restart storm is not a fault to hide: the fault is not on the
+  DomU side (usually the Dom0 server or the vchan channel).
+
+The loop runs as **root** ([ADR 0008](../decisions/0008-domu-vchan-input-supervisor-root.md)
+— accepted deviation, same privilege as the root client it supervises): the
+client is started as root by `setup-vchan.sh` and inspecting its
+`/proc/<pid>/fd` requires the same privileges. The two sides compose: a
+DomU that restarts its client lands on the (possibly freshly recreated)
+Dom0 server, and a Dom0 that recreates its server is reconnected by the
+DomU loop.
 
 ## Follow-ups
 

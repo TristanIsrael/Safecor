@@ -25,3 +25,4 @@ Entries are numbered in chronological order. A decision that is superseded keeps
 | [0005](0005-remove-libvirt-from-dom0.md) | Remove libvirt from Dom0 | Proposed (issue #265) |
 | [0006](0006-domid-source-of-truth.md) | Demote domid cache from "source of truth" to self-healed convenience cache | Accepted (issue #275) |
 | [0007](0007-dom0-xenbus-grant.md) | Grant the `safecor` group read/write on Dom0's `/dev/xen/xenbus` (udev rule + initd fallback) and remove the orphaned doas conf | Implemented (issue #275, run 21 F1/F4) — pending hardware re-validation |
+| [0008](0008-domu-vchan-input-supervisor-root.md) | The DomU input vchan client supervisor runs as root (accepted deviation, same privilege as the root client it supervises) | Accepted (issue #280, round 2) — pending hardware validation (run 25) |

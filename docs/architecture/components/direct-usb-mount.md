@@ -2,7 +2,7 @@
 
 > **Scope**: the `direct_mount` feature — a DomU mounts `/media/usb` directly from `sys-usb` over a vchan SFTP channel (sshfs).
 >
-> **Last updated**: 2026-12-05
+> **Last updated**: 2026-12-06
 >
 > **Main artifacts**: `SysUsbController` + the `safecor_direct_mount` component (`_sys_usb_controller.py`, sys-usb), the `safecor-dm-channels.py` root helper (sys-usb), `DirectMountManager` (`_direct_mount_manager.py`, DomU), the `sftp` vchan channel, `sshfs`.
 
@@ -184,6 +184,41 @@ change kills the stale `sshfs` session group and the watchdog remounts
 against the new channel — run 21 showed the server side alone was not
 enough: the stale mount kept running on top of the recreated channel data
 until the `sshfs` process was killed by hand.
+
+## Robustness (issue #280, round 2)
+
+**Logging.** Every `DirectMountManager` event is logged through
+`SysLogger("DirectMountManager")` (syslog, ident `Safecor/DirectMountManager`;
+`error`/`warning`/`critical` are also mirrored to the process stderr) instead
+of an in-memory-only logger, so a boot cascade (a stale mount, a
+`E2BIG`→`EBADF`→`EINVAL` xenstore storm) is visible in the domain logs.
+
+**Disk-state-driven sshfs health probe.** `DirectMountManager` subscribes to
+`system/disks/state` (published by sys-usb's USB handling). The MQTT callback
+stays fast (NFR-1): it accepts only `connected`/`disconnected` values,
+deduplicates per disk, and wakes the worker — no probe on the callback
+thread. The worker then probes the mount point (`ls` on `/media/usb`,
+**3 attempts, 5 s timeout each**) and kills the sshfs session only when the
+probe is unhealthy — a `disconnected` disk whose mount point no longer
+answers, or a `connected` disk whose mount point is dead. The
+**watchdog** (the single remount point) remounts into a fresh sandbox.
+This path **never mounts or remounts** — it only kills.
+
+*Mapping rule*: at most **one** session is active per DomU (the manager is
+per-domain), so every disk event applies to the single active session — the
+`disk` field of the event is used for deduplication only, never for session
+selection.
+
+**XenStore monitor survival.** The channel identity monitor (point 5 above)
+runs on a `XenStore.monitor` that is resilient to a dead xenstore handle:
+a `read_watch` failure with `EBADF`/`EINVAL` (the handle is stale, e.g.
+after an `E2BIG` storm) rebuilds the handle with a fresh connection and
+re-registers all watches, and the monitor continues. Repeated deaths —
+**3 within 60 s** — trigger a give-up: the monitor invokes its `on_dead`
+callback once, suspends for **30 s** (interruptible), then re-arms (fresh
+connection + resync); each following give-up repeats the cycle. A run of
+**5 consecutive** `read_watch` failures (any error) also gives up and
+notifies `on_dead`. The thresholds are injectable for tests.
 
 ## Related
 
