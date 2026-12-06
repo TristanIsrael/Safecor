@@ -717,9 +717,10 @@ class TestChannelIdentityAction(unittest.TestCase):
         )
 
 
-class TestKillSshfsForIdentityChange(DirectMountManagerBase):
-    """The kill path: the whole sshfs session group goes down and the
-    watchdog (blocked on the process) drives the remount."""
+class TestKillSshfsSession(DirectMountManagerBase):
+    """The kill path (issue #275 / #280): the whole sshfs session group
+    goes down and the watchdog (blocked on the process) drives the
+    remount."""
 
     def _armed_manager(self, proc):
         m = self.manager
@@ -741,7 +742,7 @@ class TestKillSshfsForIdentityChange(DirectMountManagerBase):
                 self.assertTrue(_wait_until(lambda: os.path.exists(pidfile)))
                 m = self._armed_manager(proc)
                 with patch.object(dmm.subprocess, "run") as run_mock:
-                    m._DirectMountManager__kill_sshfs_for_identity_change()
+                    m._DirectMountManager__kill_sshfs_session("test kill")
                 proc.wait(timeout=10)
 
                 # The grandchild (sleep) is in the same session group: it
@@ -769,7 +770,7 @@ class TestKillSshfsForIdentityChange(DirectMountManagerBase):
             work_event.clear()
             m._DirectMountManager__start_watchdog()
             with patch.object(dmm.subprocess, "run"):
-                m._DirectMountManager__kill_sshfs_for_identity_change()
+                m._DirectMountManager__kill_sshfs_session("test kill")
             self.assertTrue(
                 work_event.wait(timeout=10),
                 "the watchdog did not wake after the session group kill",
@@ -792,7 +793,7 @@ class TestKillSshfsForIdentityChange(DirectMountManagerBase):
             patch.object(dmm.os, "killpg") as killpg,
             patch.object(dmm.subprocess, "run"),
         ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+            m._DirectMountManager__kill_sshfs_session("test kill")
         signals = [call.args[1] for call in killpg.call_args_list]
         self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
         self.assertIsNone(m._DirectMountManager__sshfs_process)
@@ -809,11 +810,278 @@ class TestKillSshfsForIdentityChange(DirectMountManagerBase):
             patch.object(dmm.os, "killpg") as killpg,
             patch.object(dmm.subprocess, "run"),
         ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+            m._DirectMountManager__kill_sshfs_session("test kill")
         killpg.assert_not_called()
         proc.wait.assert_not_called()
         self.assertIsNone(m._DirectMountManager__sshfs_process)
         self.assertFalse(m._DirectMountManager__mounted)
+
+
+####
+# DISK_STATE health probe (issue #280)
+#
+
+
+class TestProbeMountPoint(unittest.TestCase):
+    """The module-level health probe: an ``ls`` on the mount point.
+
+    A healthy session answers the FUSE request, a dead one blocks until
+    the timeout (a pending FUSE request) or fails (a severed transport).
+    """
+
+    def test_success_on_first_attempt(self):
+        with patch.object(dmm.subprocess, "run") as run:
+            run.return_value = MagicMock(returncode=0)
+            self.assertTrue(dmm.probe_mount_point("/media/usb"))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], ["ls", "/media/usb"])
+
+    def test_success_after_failures(self):
+        with patch.object(dmm.subprocess, "run") as run:
+            run.side_effect = [
+                MagicMock(returncode=1),
+                subprocess.TimeoutExpired("ls", dmm.PROBE_TIMEOUT),
+                MagicMock(returncode=0),
+            ]
+            self.assertTrue(dmm.probe_mount_point("/media/usb"))
+        self.assertEqual(run.call_count, 3)
+
+    def test_all_attempts_timeout(self):
+        with patch.object(dmm.subprocess, "run") as run:
+            run.side_effect = subprocess.TimeoutExpired("ls", dmm.PROBE_TIMEOUT)
+            self.assertFalse(dmm.probe_mount_point("/media/usb"))
+        self.assertEqual(run.call_count, dmm.PROBE_ATTEMPTS)
+
+    def test_all_attempts_fail(self):
+        with patch.object(dmm.subprocess, "run") as run:
+            run.return_value = MagicMock(returncode=254)
+            self.assertFalse(dmm.probe_mount_point("/media/usb"))
+        self.assertEqual(run.call_count, dmm.PROBE_ATTEMPTS)
+
+    def test_each_attempt_has_the_timeout(self):
+        with patch.object(dmm.subprocess, "run") as run:
+            run.return_value = MagicMock(returncode=254)
+            dmm.probe_mount_point("/media/usb")
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], dmm.PROBE_TIMEOUT)
+
+
+class TestDiskStateCallback(DirectMountManagerBase):
+    """DISK_STATE notifications: deduplication and queueing (NFR-1).
+
+    The MQTT callback is fast (state updates only): the probe itself runs
+    on the worker thread (a blocking subprocess call is not allowed on the
+    MQTT thread).
+    """
+
+    def test_on_ready_subscribes_disk_state(self):
+        m = self.manager
+        m._DirectMountManager__query_my_config = MagicMock()
+        m._DirectMountManager__on_ready()
+        topics = [c.args[0] for c in self.api.subscribe.call_args_list]
+        self.assertIn(Topics.DISK_STATE, topics)
+
+    def test_connected_event_is_queued(self):
+        m = self.manager
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "connected"})
+        self.assertEqual(
+            m._DirectMountManager__pending_disk_events, [("sda1", "connected")]
+        )
+        self.assertEqual(m._DirectMountManager__disk_states, {"sda1": "connected"})
+        self.assertTrue(m._DirectMountManager__work_event.is_set())
+
+    def test_disconnected_event_is_queued(self):
+        m = self.manager
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "disconnected"})
+        self.assertEqual(
+            m._DirectMountManager__pending_disk_events, [("sda1", "disconnected")]
+        )
+
+    def test_duplicate_state_is_dropped(self):
+        m = self.manager
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "connected"})
+        m._DirectMountManager__work_event.clear()
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "connected"})
+        self.assertEqual(
+            m._DirectMountManager__pending_disk_events, [("sda1", "connected")]
+        )
+        self.assertFalse(m._DirectMountManager__work_event.is_set())
+
+    def test_state_change_is_requeued(self):
+        m = self.manager
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "connected"})
+        m._DirectMountManager__on_disk_state({"disk": "sda1", "state": "disconnected"})
+        self.assertEqual(
+            m._DirectMountManager__pending_disk_events,
+            [("sda1", "connected"), ("sda1", "disconnected")],
+        )
+        self.assertEqual(m._DirectMountManager__disk_states, {"sda1": "disconnected"})
+
+    def test_non_actionable_states_are_ignored(self):
+        m = self.manager
+        for state in ("mounted", "unmounted", "unknown", "weird"):
+            m._DirectMountManager__on_disk_state({"disk": "sda1", "state": state})
+        self.assertEqual(m._DirectMountManager__pending_disk_events, [])
+
+    def test_missing_disk_is_ignored(self):
+        m = self.manager
+        m._DirectMountManager__on_disk_state({"state": "connected"})
+        self.assertEqual(m._DirectMountManager__pending_disk_events, [])
+
+    def test_non_string_disk_is_ignored(self):
+        m = self.manager
+        for disk in (123, ["sda1"], {"disk": "sda1"}, b"sda1", None):
+            m._DirectMountManager__on_disk_state({"disk": disk, "state": "connected"})
+        self.assertEqual(m._DirectMountManager__pending_disk_events, [])
+        self.assertEqual(m._DirectMountManager__disk_states, {})
+
+    def test_queue_cap_drops_oldest_events(self):
+        m = self.manager
+        for i in range(dmm.DISK_EVENT_QUEUE_MAX + 4):
+            m._DirectMountManager__on_disk_state(
+                {"disk": f"sdz{i}", "state": "connected"}
+            )
+        queue = m._DirectMountManager__pending_disk_events
+        self.assertEqual(len(queue), dmm.DISK_EVENT_QUEUE_MAX)
+        self.assertEqual(queue[0], ("sdz4", "connected"))
+        self.assertEqual(queue[-1], (f"sdz{dmm.DISK_EVENT_QUEUE_MAX + 3}", "connected"))
+        self.assertEqual(m._DirectMountManager__dropped_disk_events, 4)
+
+    def test_dedup_state_reset_on_label_storm(self):
+        m = self.manager
+        for i in range(dmm.DISK_STATE_TRACK_MAX):
+            m._DirectMountManager__on_disk_state(
+                {"disk": f"sd{i:02d}", "state": "connected"}
+            )
+        self.assertEqual(
+            len(m._DirectMountManager__disk_states), dmm.DISK_STATE_TRACK_MAX
+        )
+        # The next unique label resets the dedup state instead of
+        # growing it (SEC-103).
+        m._DirectMountManager__on_disk_state({"disk": "newdisk", "state": "connected"})
+        self.assertEqual(m._DirectMountManager__disk_states, {"newdisk": "connected"})
+
+    def test_dropped_events_logged_once_per_drain(self):
+        m = self.manager
+        for i in range(dmm.DISK_EVENT_QUEUE_MAX + 2):
+            m._DirectMountManager__on_disk_state(
+                {"disk": f"sdz{i}", "state": "connected"}
+            )
+        with patch.object(m, f"{MANGLE}__log") as log:
+            m._DirectMountManager__handle_disk_events()
+        expected = (
+            "2 disk state event(s) dropped "
+            f"(event queue full, cap {dmm.DISK_EVENT_QUEUE_MAX})"
+        )
+        log.assert_any_call("warning", expected)
+        self.assertEqual(m._DirectMountManager__dropped_disk_events, 0)
+
+    def test_on_message_routes_disk_state(self):
+        m = self.manager
+        m._DirectMountManager__on_message(
+            Topics.DISK_STATE, {"disk": "sda1", "state": "connected"}
+        )
+        self.assertEqual(
+            m._DirectMountManager__pending_disk_events, [("sda1", "connected")]
+        )
+
+
+class TestDiskStateWorker(DirectMountManagerBase):
+    """Worker: the probe decision over the live session.
+
+    Mapping rule (issue #280): the single session serves all the disks of
+    sys-usb, so any disk event applies to the single active session — the
+    disk label deduplicates the events, it never selects a session.  The
+    path never mounts or remounts (the watchdog is the sole remount actor).
+    """
+
+    def _armed_manager(self):
+        m = self.manager
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__sshfs_process = MagicMock()
+        return m
+
+    def test_unhealthy_probe_kills_on_disconnect(self):
+        m = self._armed_manager()
+        with (
+            patch.object(dmm, "probe_mount_point", return_value=False) as probe,
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill,
+        ):
+            m._DirectMountManager__handle_disk_state("sda1", "disconnected")
+        probe.assert_called_once_with(Constants.USB_MOUNT_POINT)
+        kill.assert_called_once()
+        reason = kill.call_args.args[0]
+        self.assertIn("sda1", reason)
+        self.assertIn("disconnected", reason)
+
+    def test_unhealthy_probe_kills_on_connect(self):
+        m = self._armed_manager()
+        with (
+            patch.object(dmm, "probe_mount_point", return_value=False),
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill,
+        ):
+            m._DirectMountManager__handle_disk_state("sda1", "connected")
+        kill.assert_called_once()
+        reason = kill.call_args.args[0]
+        self.assertIn("sda1", reason)
+        self.assertIn("connected", reason)
+
+    def test_healthy_probe_keeps_session(self):
+        m = self._armed_manager()
+        with (
+            patch.object(dmm, "probe_mount_point", return_value=True) as probe,
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill,
+        ):
+            m._DirectMountManager__handle_disk_state("sda1", "disconnected")
+        probe.assert_called_once_with(Constants.USB_MOUNT_POINT)
+        kill.assert_not_called()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_not_mounted_does_not_probe(self):
+        m = self.manager
+        m._DirectMountManager__mounted = False
+        m._DirectMountManager__sshfs_process = None
+        with (
+            patch.object(dmm, "probe_mount_point") as probe,
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill,
+        ):
+            m._DirectMountManager__handle_disk_state("sda1", "disconnected")
+        probe.assert_not_called()
+        kill.assert_not_called()
+
+    def test_handle_disk_events_drains_queue(self):
+        m = self._armed_manager()
+        m._DirectMountManager__pending_disk_events = [
+            ("sda1", "connected"),
+            ("sda2", "disconnected"),
+        ]
+        with (
+            patch.object(dmm, "probe_mount_point", side_effect=[False, True]) as probe,
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill,
+        ):
+            m._DirectMountManager__handle_disk_events()
+        self.assertEqual(m._DirectMountManager__pending_disk_events, [])
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(kill.call_count, 1)
+
+    def test_worker_processes_disk_events(self):
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__pending_disk_events = [("sda1", "connected")]
+        m._DirectMountManager__work_event.set()
+        with (
+            patch.object(
+                m,
+                f"{MANGLE}__handle_disk_events",
+                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
+            ) as handle,
+            patch.object(m, f"{MANGLE}__do_work") as do_work,
+            patch.object(m, f"{MANGLE}__ensure_channel_monitor") as ensure_mock,
+        ):
+            m._DirectMountManager__worker_loop()
+        handle.assert_called_once()
+        do_work.assert_not_called()
+        ensure_mock.assert_not_called()
 
 
 def _pid_gone(pid):
@@ -971,8 +1239,8 @@ class TestWorkerIdentityKill(ChannelMonitorBase):
         with (
             patch.object(
                 m,
-                f"{MANGLE}__kill_sshfs_for_identity_change",
-                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
+                f"{MANGLE}__kill_sshfs_session",
+                side_effect=lambda reason: setattr(m, f"{MANGLE}__running", False),
             ) as kill_mock,
             patch.object(m, f"{MANGLE}__do_work") as do_work,
             patch.object(m, f"{MANGLE}__ensure_channel_monitor") as ensure_mock,
@@ -1053,7 +1321,7 @@ class TestChannelMonitorIntegration(ChannelMonitorBase):
         # The worker re-reads the snapshot: same domid for now, node
         # absent → the decision is "wait" (no kill), the mount is kept
         # alive while the channel is absent.
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+        with patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill_mock:
             m._DirectMountManager__handle_identity_change()
         self.assertEqual(self._actions[-1], "wait")
         kill_mock.assert_not_called()
@@ -1082,7 +1350,7 @@ class TestChannelMonitorIntegration(ChannelMonitorBase):
         )
         # The worker re-reads the snapshot and decides "kill": the sshfs
         # session group goes down (the watchdog drives the remount).
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+        with patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill_mock:
             m._DirectMountManager__handle_identity_change()
         self.assertEqual(self._actions[-1], "kill")
         kill_mock.assert_called_once()
@@ -1102,7 +1370,7 @@ class TestChannelMonitorIntegration(ChannelMonitorBase):
         self.assertTrue(
             _wait_until(lambda: m._DirectMountManager__identity_change_requested)
         )
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
+        with patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill_mock:
             m._DirectMountManager__handle_identity_change()
         self.assertEqual(self._actions[-1], "same")
         kill_mock.assert_not_called()
@@ -1253,7 +1521,7 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
         )
         with (
             patch.object(dmm, "System") as system,
-            patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock,
+            patch.object(m, f"{MANGLE}__kill_sshfs_session") as kill_mock,
         ):
             system.domain_name.return_value = DOMAIN
             m._DirectMountManager__handle_identity_change()
@@ -1302,7 +1570,7 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
             patch.object(dmm.os, "getpgid", return_value=1234),
             patch.object(dmm.subprocess, "run"),
         ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+            m._DirectMountManager__kill_sshfs_session("test kill")
         killpg.assert_any_call(1234, signal.SIGTERM)
         killpg.assert_any_call(1234, signal.SIGKILL)
         self.assertIsNone(m._DirectMountManager__sshfs_process)
@@ -1321,10 +1589,10 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
             patch.object(dmm.os, "killpg"),
             patch.object(dmm.os, "getpgid", return_value=1234),
             patch.object(dmm.subprocess, "run"),
-            patch.object(dmm.Logger, "error") as error,
+            patch.object(dmm, "SysLogger") as sys_logger,
         ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
-        error.assert_called_once()
+            m._DirectMountManager__kill_sshfs_session("test kill")
+        sys_logger.return_value.error.assert_called_once()
         self.assertFalse(m._DirectMountManager__mounted)
 
     def test_kill_without_process_still_unmounts(self):
@@ -1332,7 +1600,7 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
         m._DirectMountManager__mounted = True
         m._DirectMountManager__sshfs_process = None
         with patch.object(dmm.subprocess, "run"):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+            m._DirectMountManager__kill_sshfs_session("test kill")
         self.assertIsNone(m._DirectMountManager__sshfs_process)
         self.assertFalse(m._DirectMountManager__mounted)
 
@@ -1347,7 +1615,7 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
             patch.object(dmm.os, "getpgid", return_value=1234),
             patch.object(dmm.subprocess, "run"),
         ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()  # no raise
+            m._DirectMountManager__kill_sshfs_session("test kill")  # no raise
         self.assertIsNone(m._DirectMountManager__sshfs_process)
         self.assertFalse(m._DirectMountManager__mounted)
 

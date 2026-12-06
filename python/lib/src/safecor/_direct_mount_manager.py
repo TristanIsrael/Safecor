@@ -16,7 +16,13 @@ whole process life and reacts to the bus events instead of polling:
   the watchdog remounts against the new channel (issue #275). The watch
   callback is flag-only (no XenStore read on the watch thread): the
   worker re-reads the channel snapshot on its wake and decides (M-1:
-  one XenStore instance per thread).
+  one XenStore instance per thread),
+- the ``DISK_STATE`` notifications (published by the sys-usb controller
+  on every USB connect/disconnect) queue a health probe of the sshfs
+  mount point for the worker thread: a session that does not answer is
+  killed so the watchdog remounts it (issue #280). The MQTT callback is
+  fast (deduplication + queueing only, NFR-1) and the probe never
+  mounts or remounts (the watchdog is the sole remount actor).
 
 ``/media/usb`` is mounted proactively at the end of the domain startup and
 kept permanent, whether or not a USB disk is connected (the sshfs mount of
@@ -40,7 +46,7 @@ from . import (
     ComponentsHelper,
     ComponentState,
     Constants,
-    Logger,
+    DiskState,
     MountMode,
     MqttFactory,
     SysLogger,
@@ -56,6 +62,24 @@ except ImportError:
 
 VCHAN_SFTP_SCRIPT_PATH = "/usr/local/bin/vchan-sftp"
 MY_CONFIG_QUERY_TIMEOUT = 10  # seconds
+
+# Health probe of the sshfs mount point (issue #280): the probe runs
+# ``ls`` on the mount point (a FUSE request through the SFTP session) —
+# a healthy session answers, a dead one blocks (a pending FUSE request)
+# or fails (a severed transport).  The number of attempts before the
+# session is declared unhealthy, and the timeout (seconds) of each
+# attempt: a single slow FUSE flush (an USB event in flight) must not
+# kill a healthy session.
+PROBE_ATTEMPTS = 3
+PROBE_TIMEOUT = 5  # seconds
+
+# DISK_STATE event queue caps (issue #280, security audit SEC-103): a
+# storm of events with unique disk labels must not grow the pending
+# queue — or the per-disk deduplication state — without bound.  The
+# oldest pending event is dropped (a kill still requires a failing
+# probe) and the deduplication state is reset on overflow.
+DISK_EVENT_QUEUE_MAX = 16
+DISK_STATE_TRACK_MAX = 64
 
 # The XenStore token of the SFTP channel watch (one watch per instance).
 CHANNEL_WATCH_TOKEN = "direct-mount-sftp-channel"
@@ -121,6 +145,42 @@ def channel_identity_action(
     return "wait"
 
 
+def probe_mount_point(mount_point: str) -> bool:
+    """Probes the health of an sshfs mount point (issue #280).
+
+    The probe is a plain ``ls`` (a FUSE request through the SFTP
+    session): a healthy session answers, a dead one blocks until the
+    timeout (a pending FUSE request) or fails (a severed transport).
+    It is attempted up to PROBE_ATTEMPTS times: a single slow FUSE
+    flush (an USB event in flight) must not declare a healthy session
+    dead.
+
+    Module-level function (not a method): it can be substituted in the
+    unit tests (the manager calls it through the module attribute).
+
+    Args:
+        mount_point: The mount point path to probe.
+
+    Returns:
+        True when at least one attempt answered successfully, False
+        when every attempt timed out or failed (the session is
+        unhealthy).
+    """
+    for _ in range(PROBE_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                ["ls", mount_point],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=PROBE_TIMEOUT,
+            )
+            if result.returncode == 0:
+                return True
+        except subprocess.SubprocessError:
+            continue
+    return False
+
+
 class DirectMountManager:
     """Manages the direct USB mount from sys-usb via vchan+sshfs.
 
@@ -133,6 +193,9 @@ class DirectMountManager:
     - the ``safecor_direct_mount`` component state (published by the
       sys-usb controller) triggers the mount (``READY``) or the unmount
       (``OFF``),
+    - the ``DISK_STATE`` notifications (USB connect/disconnect) queue a
+      health probe of the mount point: a session that does not answer
+      is killed so the watchdog remounts it (issue #280),
     - a watchdog thread blocked on the sshfs process catches its death
       and remounts.
 
@@ -163,6 +226,15 @@ class DirectMountManager:
         self.__channel_identity: tuple[int | None, str | None, str | None] | None = None
         self.__identity_change_requested = False
         self.__channel_monitor_active = False
+        # DISK_STATE notifications (issue #280): the last state seen per
+        # disk (deduplication, updated on the MQTT thread) and the
+        # events queued for the worker (the health probe runs on the
+        # worker thread, NFR-1).
+        self.__disk_states: dict[str, str] = {}
+        self.__pending_disk_events: list[tuple[str, str]] = []
+        # Number of pending events dropped for a full queue (logged once
+        # per drain, SEC-103).
+        self.__dropped_disk_events = 0
         # M-1: one XenStore instance per thread — self.__xs is only read
         # from the worker thread; self.__xs_monitor runs the watch (and
         # its flag-only callback) on the dedicated reader thread and is
@@ -179,13 +251,16 @@ class DirectMountManager:
     def __log(self, level: str, message: str) -> None:
         """Logs a message and mirrors it on standard error.
 
-        The openrc instance (``direct-mount``) redirects its output to
-        ``/dev/null`` by default, and the MQTT log messages of this
-        standalone process can be lost (short-lived client). The mirror on
-        standard error is what makes a manually started process report its
-        diagnostics on the domain console.
+        The message goes to the system logger (ident
+        ``Safecor/DirectMountManager``, always visible in the syslog —
+        the MQTT log channel of this standalone process can be lost,
+        the client is short-lived, issue #280 run 24 finding F24-3) and
+        to standard error: the openrc instance (``direct-mount``)
+        discards the process output by default, and the mirror is what
+        makes a manually started process report its diagnostics on the
+        domain console.
         """
-        getattr(Logger(), level)(message)
+        getattr(SysLogger("DirectMountManager"), level)(message)
         print(f"direct-mount: {message}", file=sys.stderr)
 
     def is_mounted(self) -> bool:
@@ -254,6 +329,7 @@ class DirectMountManager:
         """
         self.__api.subscribe(f"{Topics.MY_CONFIG}/response")
         self.__api.subscribe(f"{Topics.DISCOVER_COMPONENTS}/response")
+        self.__api.subscribe(Topics.DISK_STATE)
         self.__api.discover_components()
         if self.__mount_mode is None and not self.__disabled:
             self.__query_my_config()
@@ -267,6 +343,53 @@ class DirectMountManager:
         if topic == f"{Topics.DISCOVER_COMPONENTS}/response":
             self.__on_components_response(payload)
             return
+
+        if topic == Topics.DISK_STATE:
+            self.__on_disk_state(payload)
+            return
+
+    def __on_disk_state(self, payload: dict) -> None:
+        """DISK_STATE notification (fast, NFR-1): state updates only.
+
+        The (disk, state) pair is deduplicated per disk and queued for
+        the worker, which runs the health probe (a blocking subprocess
+        call, not allowed on the MQTT thread).  Only the
+        connected/disconnected states are actionable (the mounted/
+        unmounted states belong to the file-mount path).
+
+        Mapping rule (issue #280): the manager keeps at most one sshfs
+        session (a single /media/usb mount serving all the disks of
+        sys-usb), so any disk event applies to the single active
+        session: the disk label deduplicates the events, it never
+        selects a session.
+        """
+        disk = payload.get("disk")
+        state = payload.get("state")
+        if state not in (
+            DiskState.CONNECTED.value,
+            DiskState.DISCONNECTED.value,
+        ):
+            return
+        if not isinstance(disk, str):
+            # A non-string label is unhashable (and unloggable at
+            # scale): reject it before any state is built (SEC-103).
+            return
+        if self.__disk_states.get(disk) == state:
+            # Duplicate (the same state was already seen for this disk).
+            return
+        if len(self.__disk_states) >= DISK_STATE_TRACK_MAX:
+            # An event storm with unique labels would grow the dedup
+            # state without bound: reset it (harmless — a kill still
+            # requires a failing probe, SEC-103).
+            self.__disk_states.clear()
+        self.__disk_states[disk] = state
+        if len(self.__pending_disk_events) >= DISK_EVENT_QUEUE_MAX:
+            # Drop the oldest event (the worker is still catching up);
+            # a kill still requires a failing probe (SEC-103).
+            self.__pending_disk_events.pop(0)
+            self.__dropped_disk_events += 1
+        self.__pending_disk_events.append((disk, state))
+        self.__work_event.set()
 
     def __on_my_config_response(self, payload: dict) -> None:
         mode = self.__parse_mount_mode(payload)
@@ -380,6 +503,15 @@ class DirectMountManager:
                     # wake.
                     self.__handle_identity_change()
                     continue
+                if self.__pending_disk_events:
+                    # A disk state event (issue #280): probe the session
+                    # and kill it when it does not answer; the watchdog
+                    # drives the remount on its wake.  The remount
+                    # decision is left to the next wake (the watchdog's
+                    # event or the 1 s period), so the watchdog of a
+                    # killed session never unmounts its replacement.
+                    self.__handle_disk_events()
+                    continue
                 self.__ensure_channel_monitor()
                 self.__do_work()
             except Exception as e:
@@ -449,6 +581,58 @@ class DirectMountManager:
         self.__log("warning", "the sshfs process terminated, remounting")
         self.__mounted = False
         self.__work_event.set()
+
+    ####
+    # DISK_STATE health probe (issue #280)
+    #
+    def __handle_disk_events(self) -> None:
+        """Processes the queued disk state events (worker thread).
+
+        The queue is drained atomically (an event appended while the
+        drain runs is kept for the next wake).  Each event probes the
+        session's mount point and kills the session when it does not
+        answer: the watchdog (blocked on the sshfs process) drives the
+        remount on its wake.  This path never mounts or remounts (the
+        watchdog is the sole remount actor).
+        """
+        events = self.__pending_disk_events
+        self.__pending_disk_events = []
+        if self.__dropped_disk_events:
+            self.__log(
+                "warning",
+                f"{self.__dropped_disk_events} disk state event(s) dropped "
+                f"(event queue full, cap {DISK_EVENT_QUEUE_MAX})",
+            )
+            self.__dropped_disk_events = 0
+        for disk, state in events:
+            self.__handle_disk_state(disk, state)
+
+    def __handle_disk_state(self, disk: str, state: str) -> None:
+        """Applies one disk state event to the live session (worker).
+
+        The session is probed (``probe_mount_point``): a dead session
+        (its SFTP session was killed by the sys-usb mdev hook on the
+        USB event, or its transport is severed) is taken down so the
+        watchdog remounts it — against the new disk when the event is a
+        connection, empty when it is a disconnection (the mount is kept
+        permanent).  A healthy session is kept.
+
+        Args:
+            disk: The disk label of the event (deduplication only —
+                the single session serves all the disks).
+            state: The state of the event (``connected`` or
+                ``disconnected``).
+        """
+        if not self.__mounted or self.__sshfs_process is None:
+            return
+        if not probe_mount_point(Constants.USB_MOUNT_POINT):
+            if state == DiskState.DISCONNECTED.value:
+                reason = (
+                    f"disk {disk} is disconnected and the mount point does not answer"
+                )
+            else:
+                reason = f"disk {disk} is connected but the mount point does not answer"
+            self.__kill_sshfs_session(reason)
 
     ####
     # SFTP channel identity monitoring (issue #275)
@@ -578,7 +762,7 @@ class DirectMountManager:
         if snapshot is None:
             return
         if channel_identity_action(self.__channel_identity, snapshot) == "kill":
-            self.__kill_sshfs_for_identity_change()
+            self.__kill_sshfs_session("the SFTP channel identity changed")
 
     def __read_channel_snapshot(self) -> dict | None:
         """The current state of the SFTP channel node (worker thread).
@@ -644,16 +828,21 @@ class DirectMountManager:
             return
         self.__channel_identity = (self.__read_peer_domid(), ring, event)
 
-    def __kill_sshfs_for_identity_change(self) -> None:
-        """Kills the sshfs session group after a channel identity change.
+    def __kill_sshfs_session(self, reason: str) -> None:
+        """Kills the sshfs session group (the watchdog remounts it).
 
-        The sshfs process was started in its own session
-        (``start_new_session=True``): a SIGTERM to the whole process group
-        (bounded wait, then SIGKILL) takes down sshfs and the
-        vchan-socket-proxy child with it — the session is pinned to the
-        old channel, so an in-place reconnect is impossible. The mount is
-        unmounted and cleared: the watchdog (blocked on the sshfs process)
-        and/or the next worker wake remount it against the new channel.
+        The session is pinned to its SFTP channel: an in-place
+        reconnect is impossible (issue #280), a session loss is a
+        process death that funnels through the watchdog.  The sshfs
+        process was started in its own session
+        (``start_new_session=True``): a SIGTERM to the whole process
+        group (bounded wait, then SIGKILL) takes down sshfs and the
+        vchan-socket-proxy child with it.  The mount is unmounted and
+        cleared: the watchdog (blocked on the sshfs process) and/or the
+        next worker wake remount it.
+
+        Args:
+            reason: Why the session is killed (logged with the event).
         """
         proc = self.__sshfs_process
         if proc is not None:
@@ -680,10 +869,7 @@ class DirectMountManager:
         self.__sshfs_process = None
         self.__unmount()
         self.__mounted = False
-        self.__log(
-            "warning",
-            "sshfs session killed after a channel identity change, remounting",
-        )
+        self.__log("warning", f"sshfs session killed ({reason}), remounting")
 
     def __stop_channel_monitor(self) -> None:
         """Stops the XenStore connections of the channel monitoring
@@ -783,9 +969,10 @@ class DirectMountManager:
 
         try:
             # start_new_session: sshfs and its vchan-socket-proxy child run
-            # in their own session (process group), so a channel identity
-            # change can kill the whole session tree at once (see
-            # __kill_sshfs_for_identity_change, issue #275).
+            # in their own session (process group), so a session kill
+            # (a channel identity change, an unhealthy probe) takes down
+            # the whole session tree at once (see __kill_sshfs_session,
+            # issues #275 / #280).
             self.__sshfs_process = subprocess.Popen(
                 [
                     "sshfs",
