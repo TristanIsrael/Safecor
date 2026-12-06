@@ -31,3 +31,6 @@ rc-update add restart-monitor default
 echo "Enable vchan servers"
 rc-update add setup-vchan default
 rc-service setup-vchan start || true # Fail silently
+
+echo "Enable input vchan client supervisor"
+rc-update add supervise-vchan-input default

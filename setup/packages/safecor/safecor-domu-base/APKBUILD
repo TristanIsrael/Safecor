@@ -7,7 +7,7 @@
 # Maintainer: Tristan Israël <tristan.israel@alefbet.net>
 pkgname=safecor-domu-base
 pkgver=2.0
-pkgrel=0
+pkgrel=1
 pkgdesc="Safecor - Base package for business domain"
 url="https://www.alefbet.net/"
 arch="all"
@@ -35,5 +35,7 @@ package() {
     install -m 755 init/direct-mount.initd "$pkgdir"/etc/init.d/direct-mount
     install -m 755 init/setup-vchan.initd "$pkgdir"/etc/init.d/setup-vchan
     install -m 755 init/restart-monitor.initd "$pkgdir"/etc/init.d/restart-monitor
+    install -m 755 scripts/supervise-vchan-input.sh "$pkgdir"/usr/lib/safecor/bin/supervise-vchan-input.sh
+    install -m 755 init/supervise-vchan-input.initd "$pkgdir"/etc/init.d/supervise-vchan-input
     install -m 644 doas-svc-restart-monitor.conf "$pkgdir"/etc/doas.d/doas-svc-restart-monitor.conf
 }

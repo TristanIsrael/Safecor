@@ -1,0 +1,54 @@
+#!/sbin/openrc-run
+# Start/stop the supervisor of the input vchan client in a DomU.
+#
+# The supervisor loop (supervise-vchan-input.sh) restarts the input
+# vchan-socket-proxy client when it is not running, and when it is hung
+# (it holds an open /dev/xen/xenbus fd but no /dev/xen/gntdev or
+# /dev/xen/evtchn fd for more than 60 s: the vchan connection can never
+# complete in that state — issue #280). After 3 restarts in a boot it
+# gives up and logs a user.crit message.
+#
+# The loop runs as root: the input client is started as root by
+# setup-vchan.sh and inspecting its /proc/<pid>/fd requires the same
+# privileges (the two processes must share a user for the fd table to
+# be readable).
+#
+# Security note (audit SEC-101 / condition C1): the socket and pidfile
+# live in a mosquitto-owned directory (setup-vchan.sh).  The
+# supervisor never operates on the socket while it is a symlink, and
+# this stop() only kills a root process matching the pidfile.  The
+# residual check-then-act window is a few milliseconds and still
+# requires the mosquitto foothold.  Moving the root-managed files out
+# of that namespace was rejected for this change: the socket path is
+# a product interface consumed in-DomU by safecor (_inputs_daemon.py)
+# and is tracked as a separate follow-up.
+#
+# Copyright (c) 2024-2026, Tristan Israël
+# Safecor Licence — see python/lib/LICENCE.md
+
+name="supervise-vchan-input"
+pidfile="/var/run/safecor/supervise-vchan-input.pid"
+
+depend() {
+    after setup-vchan
+}
+
+start() {
+    ebegin "Starting input vchan client supervisor"
+    mkdir -p /var/run/safecor
+    start-stop-daemon --start --make-pidfile \
+        --exec /bin/sh \
+        --pidfile "$pidfile" \
+        --background \
+        -- /usr/lib/safecor/bin/supervise-vchan-input.sh
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping input vchan client supervisor"
+    # --user root: the pidfile lives in a mosquitto-owned directory and
+    # can be replaced (SEC-102): only a root process is stopped.
+    start-stop-daemon --stop --pidfile "$pidfile" --user root --signal TERM
+    rm -f "$pidfile"
+    eend 0
+}
