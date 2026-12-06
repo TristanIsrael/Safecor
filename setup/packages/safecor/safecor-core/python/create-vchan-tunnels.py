@@ -38,6 +38,25 @@ SYS_USB_EXTRA_CHANNELS = ["input", "tty"]
 # startup failure (e.g. missing /dev/xen/gntalloc access) is visible in the logs.
 SERVER_LOG_PATH = "/var/log/safecor/vchan-servers.log"
 
+# Establishment supervision of the msg/input servers (issue #280, round 2):
+# the servers are supervised for a connected UNIX client; the tty channel is
+# deliberately not supervised in this round and keeps its exact behavior.
+SUPERVISED_CHANNELS = ("msg", "input")
+# Seconds a supervised server may stay without any connected client before a
+# one-shot warning is logged (the server is healthy but its client is absent:
+# the DomU's setup-vchan may not have started its client yet).
+NEVER_ESTABLISHED_WARN_AFTER = 60.0
+# Seconds a supervised server may stay disconnected after having been
+# established before it is stopped and recreated (a client that connected and
+# then vanished left the server in a state that is not guaranteed to accept
+# a fresh vchan connection: restart it so the DomU's reconnection lands on a
+# clean server).
+LOST_RESTART_AFTER = 300.0
+# /proc/net/unix column values (kernel 6.x, see parse_proc_net_unix):
+# Type 0x01 = SOCK_STREAM, St 0x03 = SS_CONNECTED.
+UNIX_STREAM_TYPE = 0x01
+UNIX_CONNECTED_STATE = 0x03
+
 
 def list_domain_names(store: "XenStore | None" = None) -> list[str]:
     """List the domain names from the domid convenience cache.
@@ -183,6 +202,158 @@ def reap_dead_servers(
     return removed
 
 
+# ---------------------------------------------------------------------------
+# Establishment supervision (issue #280, round 2): msg and input servers
+# only — the tty channel is never supervised (it keeps its exact behavior).
+# ---------------------------------------------------------------------------
+
+
+def supervision_decision(server_states: dict, now: float) -> list:
+    """Pure supervision policy for the supervised vchan servers.
+
+    Args:
+        server_states: Mapping ``(domid, channel) -> state`` where *state*
+            is a dict with the keys:
+            - ``"started_at"`` (float): epoch time the server process was
+              started;
+            - ``"ever_established"`` (bool): True once a connected UNIX
+              client was observed on the server's socket;
+            - ``"last_established_at"`` (float or None): epoch time the
+              client was last observed (None if never);
+            - ``"warned"`` (bool): True once the "never established"
+              warning was logged for this server process (reset when the
+              server restarts).
+        now: The current epoch time.
+
+    Returns:
+        A list of ``(action, key)`` decisions:
+        - ``("warn", key)`` — the server never saw a connected client for
+          at least ``NEVER_ESTABLISHED_WARN_AFTER`` seconds and was not
+          warned yet: the caller logs the warning once and sets
+          ``state["warned"]`` (a healthy server whose client is absent,
+          e.g. the DomU not booted yet — information, no action);
+        - ``("restart", key)`` — the server was established at least once
+          and has lost its client for more than ``LOST_RESTART_AFTER``
+          seconds: the caller stops the server and starts a fresh one (the
+          DomU's client reconnection then lands on a clean server).
+
+    Channels outside ``SUPERVISED_CHANNELS`` (the ``tty`` channel in
+    particular) are never supervised: no decision is returned for them.
+    """
+    decisions: list = []
+    for key, state in server_states.items():
+        if key[1] not in SUPERVISED_CHANNELS:
+            continue
+        if state.get("ever_established"):
+            last = state.get("last_established_at")
+            if last is not None and now - last > LOST_RESTART_AFTER:
+                decisions.append(("restart", key))
+        elif not state.get("warned") and (
+            now - state["started_at"] >= NEVER_ESTABLISHED_WARN_AFTER
+        ):
+            decisions.append(("warn", key))
+    return decisions
+
+
+def parse_proc_net_unix(text: str) -> list:
+    """Parses the text of ``/proc/net/unix`` into ``(inode, type, state)``.
+
+    The kernel prints (``net/unix/af_unix.c``, ``unix_seq_show``):
+
+    .. code-block:: text
+
+        Num       RefCount Protocol Flags    Type St Inode Path
+        00000000: 00000002 00000000 00010000 0001 03 65538 /var/run/safecor/input.sock
+
+    where *Num* is a kernel pointer (or ``00000000`` when restricted),
+    *Type* and *St* are hex columns and *Inode* is a **decimal** column
+    (older kernels print it in hex — both are accepted).  The optional
+    *Path* (bound or ``@``-prefixed abstract path) may itself contain
+    spaces, so the value columns are collected up to the first field
+    starting with ``/`` or ``@`` and the parse is anchored from the right:
+    the last three value columns are *Type*, *St* and *Inode*.
+
+    *type* and *state* are the raw values printed by the kernel (``"0001"``
+    = SOCK_STREAM, ``"03"`` = SS_CONNECTED). The header line and the
+    entries without a parseable inode are skipped.
+    """
+    entries: list = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].endswith(":"):
+            continue
+        values: list = []
+        for field in parts[1:]:
+            if field.startswith(("/", "@")):
+                break
+            values.append(field)
+        if len(values) < 3:
+            continue
+        try:
+            inode = int(values[-1], 10)
+        except ValueError:
+            try:
+                inode = int(values[-1], 16)
+            except ValueError:
+                continue
+        entries.append((inode, values[-3], values[-2]))
+    return entries
+
+
+def process_unix_socket_inodes(fd_dir: str) -> set:
+    """Returns the inodes of the UNIX sockets open in a process.
+
+    Args:
+        fd_dir: The process's ``/proc/<pid>/fd`` directory.
+    """
+    inodes: set = set()
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        return inodes
+    for fd in fds:
+        try:
+            target = os.readlink(os.path.join(fd_dir, fd))
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            try:
+                inodes.add(int(target[len("socket:[") : -1]))
+            except ValueError:
+                pass
+    return inodes
+
+
+def process_has_unix_client(pid: int, proc: str = "/proc") -> bool:
+    """Returns True when *pid* holds a connected UNIX stream socket.
+
+    The "established" signal of a vchan server (Dom0 side): the server's
+    listening socket is state ``01`` (SS_UNCONNECTED) in
+    ``/proc/net/unix``, and the accepted client connection is state
+    ``03`` (SS_CONNECTED) on a UNIX socket fd of the server process.  No
+    other fd of the process can be a connected UNIX stream (the vchan
+    side is a character device).
+    """
+    try:
+        with open(os.path.join(proc, "net", "unix")) as f:
+            net_unix = f.read()
+    except OSError:
+        return False
+    entries = parse_proc_net_unix(net_unix)
+    inodes = process_unix_socket_inodes(os.path.join(proc, str(pid), "fd"))
+    for inode, sock_type, state in entries:
+        if inode not in inodes:
+            continue
+        try:
+            type_num = int(sock_type, 16)
+            state_num = int(state, 16)
+        except ValueError:
+            continue
+        if type_num == UNIX_STREAM_TYPE and state_num == UNIX_CONNECTED_STATE:
+            return True
+    return False
+
+
 def main():
     SysLogger("create-vchan-tunnels").info("Starting vchan tunnel manager")
     print("vchan-tunnels: starting discovery loop")
@@ -196,6 +367,10 @@ def main():
 
     # Track active vchan server processes: {(domid, channel): Popen}
     active_servers: dict[tuple[str, str], subprocess.Popen] = {}
+    # Supervision state of the msg/input servers (issue #280, round 2):
+    # (domid, channel) -> {"started_at", "ever_established",
+    # "last_established_at", "warned"}
+    server_state: dict[tuple[str, str], dict] = {}
     # Track (name, channel) pairs for which a missing socket was already logged
     logged_missing_sockets: set[tuple[str, str]] = set()
 
@@ -260,6 +435,56 @@ def main():
                                 f"Socket not ready for domain={name} "
                                 f"channel={channel}, will retry: {socket_path}"
                             )
+
+            # Supervise the establishment of the msg/input servers (the tty
+            # channel is never supervised — issue #280, round 2): a server
+            # that never saw a connected client warns once, a server that
+            # lost its client for too long is stopped and recreated.
+            now = time.time()
+            for key in list(server_state.keys()):
+                if key not in active_servers:
+                    del server_state[key]
+            for key, proc in active_servers.items():
+                if key[1] not in SUPERVISED_CHANNELS:
+                    continue
+                state = server_state.get(key)
+                if state is None:
+                    state = {
+                        "started_at": now,
+                        "ever_established": False,
+                        "last_established_at": None,
+                        "warned": False,
+                    }
+                    server_state[key] = state
+                if process_has_unix_client(proc.pid):
+                    state["ever_established"] = True
+                    state["last_established_at"] = now
+
+            for action, key in supervision_decision(server_state, now):
+                domid, channel = key
+                if action == "warn":
+                    server_state[key]["warned"] = True
+                    SysLogger("create-vchan-tunnels").warning(
+                        f"vchan server never established: domid={domid} "
+                        f"channel={channel} — no connected client for "
+                        f"{NEVER_ESTABLISHED_WARN_AFTER:.0f} s"
+                    )
+                elif action == "restart" and key in current:
+                    name, domid, channel = current[key]
+                    socket_path = get_socket_path(channel, name)
+                    SysLogger("create-vchan-tunnels").warning(
+                        f"vchan server lost its client: domid={domid} "
+                        f"channel={channel} — restarting the server so the "
+                        f"reconnection lands on a clean one"
+                    )
+                    stop_server(active_servers[key])
+                    del active_servers[key]
+                    del server_state[key]
+                    proc = start_vchan_server(
+                        domid, name, channel, socket_path, server_log
+                    )
+                    if proc is not None:
+                        active_servers[key] = proc
         except Exception as e:
             SysLogger("create-vchan-tunnels").error(
                 f"Discovery iteration failed (xenstore connection issue?): "
