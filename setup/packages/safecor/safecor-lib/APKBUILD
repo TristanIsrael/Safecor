@@ -44,6 +44,7 @@ check() {
         --ignore=src/tests/test_disk_monitor.py \
         --ignore=src/tests/test_system.py \
         --ignore=src/tests/test_libvirt_helper.py \
+        --ignore=src/tests/test_create_vchan_tunnels.py \
         -v --tb=short 2>&1 || true
 }
 

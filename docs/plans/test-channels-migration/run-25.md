@@ -1,6 +1,6 @@
 # Run 25
 
-Hardware validation of **issue #280 (round 2)** — the DomU sshfs no-self-heal after a USB replug, and the run-24 findings **F24-1** (stale-XenStore race after a sys-usb restart), **F24-2** (invisible XenStore monitor give-up) and **F24-3** (no-op manager logging) — commit **`99f4153`** on `fix/domu-sshfs-event-heal` (branched from `version-2` tip `0263b5f`, round-1 commit `80eb4df`). The preceding sheet is [run 24](run-24.md); the spec is [the #280 design note](../sshfs-replug-deadlock/design-note.md) plus the round-2 plan (this sheet's §0).
+Hardware validation of **issue #280 (round 2)** — the DomU sshfs no-self-heal after a USB replug, and the run-24 findings **F24-1** (stale-XenStore race after a sys-usb restart), **F24-2** (invisible XenStore monitor give-up) and **F24-3** (no-op manager logging) — commit **`99f4153`** on `fix/domu-sshfs-event-heal` (branched from `version-2` tip `0263b5f`, round-1 commit `80eb4df`; the branch tip at test time additionally carries the `safecor-lib` 2.0.3 version-alignment build fix — no runtime behavior change). The preceding sheet is [run 24](run-24.md); the spec is [the #280 design note](../sshfs-replug-deadlock/design-note.md) plus the round-2 plan (this sheet's §0).
 
 The changes under test:
 
