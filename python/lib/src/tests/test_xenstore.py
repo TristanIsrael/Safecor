@@ -22,12 +22,23 @@ import unittest
 from inspect import isclass
 from unittest import mock
 
+
 # True when a usable ``xen.lowlevel.xs`` module is importable: the real Xen
 # bindings (Dom0 / DomUs) or the emulator's in-memory fake.  A pure import
 # stub (installed by the root conftest before this module is imported, or
 # below) exposes ``xs`` as a bare lambda with no API surface and does not
 # count.  The API surface guard test (TestBindingApiSurface) runs only
 # when this is True.
+class BindingLikeError(RuntimeError):
+    """Mirror of the real binding's ``Error`` (a ``RuntimeError`` subclass).
+
+    The real C binding (``xen.lowlevel.xs``) raises this class with
+    ``args == (errno, message)``, carries no ``.errno`` attribute and its
+    ``str()`` is the tuple.  Used to exercise the binding-shaped branch of
+    the dead-handle predicate (run 25 finding D1).
+    """
+
+
 try:
     import xen.lowlevel.xs as _xs_module  # noqa: F401
 except ImportError:
@@ -45,6 +56,19 @@ except ImportError:
     sys.modules["xen"] = _xen_pkg
     sys.modules["xen.lowlevel"] = _lowlevel_pkg
     sys.modules["xen.lowlevel.xs"] = _xs_stub
+
+# Ensure the importable ``xen.lowlevel.xs`` module exposes the binding's
+# error class (a ``RuntimeError`` subclass, ``args == (errno, message)``,
+# no ``.errno`` attribute).  The real C binding and the emulator's fake
+# both expose it; a pure stub (dev machines, the root conftest) may not.
+# Setting it here (after the import) covers both the "stub already in
+# sys.modules" and "no stub at all" paths so the dead-handle predicate's
+# ``_xs_error_class()`` lookup resolves to ``BindingLikeError``.
+_xapi_for_error = (
+    _xs_module if _xs_module is not None else sys.modules.get("xen.lowlevel.xs")
+)
+if _xapi_for_error is not None and not hasattr(_xapi_for_error, "Error"):
+    _xapi_for_error.Error = BindingLikeError
 
 BINDINGS_AVAILABLE = _xs_module is not None and isclass(getattr(_xs_module, "xs", None))
 
@@ -536,6 +560,23 @@ class TestMonitorDeadConnectionRecovery(XenStoreTestCase):
         self.fake.read_watch = dead_read_watch
         return state
 
+    def _dead_read_watch_binding(self, count: int, errno_val: int) -> dict:
+        """Wraps the fake read_watch: *count* dead-handle failures in the
+        **binding's shape** (its ``Error`` class, ``RuntimeError``
+        subclass, ``args == (errno_val, message)``, no ``.errno``
+        attribute — run 25 finding D1), then the original."""
+        original_read_watch = self.fake.read_watch
+        state = {"deaths": 0}
+
+        def dead_read_watch():
+            if state["deaths"] < count:
+                state["deaths"] += 1
+                raise BindingLikeError(errno_val, "dead connection")
+            return original_read_watch()
+
+        self.fake.read_watch = dead_read_watch
+        return state
+
     def test_dead_handle_rebuilds_and_keeps_monitoring(self):
         """An EBADF read_watch rebuilds the connection, resynchronizes
         the watches and keeps dispatching (no give-up, no suspension)."""
@@ -576,6 +617,54 @@ class TestMonitorDeadConnectionRecovery(XenStoreTestCase):
             # No give-up: a rebuild was logged, no suspension.
             error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
             self.assertTrue(any("rebuilding" in m for m in error_msgs))
+            self.assertFalse(any("susp" in m.lower() for m in error_msgs))
+        self.xs.stop()
+
+    def test_binding_shaped_dead_handle_rebuilds_and_keeps_monitoring(self):
+        """The binding's own ``Error`` (a ``RuntimeError`` subclass with
+        ``args == (errno, message)`` and no ``.errno`` attribute — run 25
+        finding D1) must be recognized as a dead connection: the handle is
+        rebuilt in place, the watches resynchronized and the monitor keeps
+        dispatching (the regression that made the monitor give up on
+        ``Error(22)`` at boot)."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        original_watch = self.fake.watch
+        watch_calls = []
+        state = self._dead_read_watch_binding(1, errno.EINVAL)
+
+        def counting_watch(path, token):
+            watch_calls.append((path, token))
+            original_watch(path, token)
+
+        self.fake.watch = counting_watch
+        with mock.patch.object(xs_mod, "SysLogger") as logger_cls:
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+            )
+            deadline = time.time() + 2.0
+            while state["deaths"] < 1 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 1)
+
+            # A fresh handle was opened (the initial one + the rebuild).
+            self.assertGreaterEqual(xs_mod.xapi.xs.call_count, 2)
+            # The watches were resynchronized after the rebuild.
+            self.assertGreaterEqual(len(watch_calls), 2)
+
+            # The monitor survived: the next event is still dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
+
+            # A rebuild was logged, no give-up, no suspension.
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("rebuilding" in m for m in error_msgs))
+            self.assertFalse(any("giving up" in m for m in error_msgs))
             self.assertFalse(any("susp" in m.lower() for m in error_msgs))
         self.xs.stop()
 
@@ -866,3 +955,65 @@ class TestBindingApiSurface(unittest.TestCase):
             [],
             f"xen.lowlevel.xs is missing methods used by XenStore: {missing}",
         )
+
+
+class TestIsDeadHandle(unittest.TestCase):
+    """The dead-handle predicate (issue #280 / run 25 finding D1).
+
+    The predicate must recognize a dead connection in **both** error shapes:
+    a plain ``OSError`` with ``.errno`` (EBADF/EINVAL) and the binding's own
+    ``Error`` class (a ``RuntimeError`` subclass, ``args == (errno, ...)``,
+    no ``.errno`` attribute — the real C binding's shape).  It must not
+    swallow any other exception.
+    """
+
+    PREDICATE = "_XenStore__is_dead_handle"
+
+    def _pred(self, exc):
+        return getattr(xs_mod.XenStore, self.PREDICATE)(exc)
+
+    def test_oserror_ebadf_is_dead(self):
+        self.assertTrue(self._pred(OSError(errno.EBADF, "Bad file descriptor")))
+
+    def test_oserror_einval_is_dead(self):
+        self.assertTrue(self._pred(OSError(errno.EINVAL, "Invalid argument")))
+
+    def test_binding_error_ebadf_is_dead(self):
+        self.assertTrue(self._pred(BindingLikeError(errno.EBADF, "dead connection")))
+
+    def test_binding_error_einval_is_dead(self):
+        self.assertTrue(self._pred(BindingLikeError(errno.EINVAL, "dead connection")))
+
+    def test_oserror_other_errno_is_not_dead(self):
+        self.assertFalse(self._pred(OSError(errno.E2BIG, "Argument list too long")))
+
+    def test_oserror_without_errno_is_not_dead(self):
+        self.assertFalse(self._pred(OSError("no errno here")))
+
+    def test_plain_runtime_error_is_not_dead(self):
+        self.assertFalse(self._pred(RuntimeError("boom")))
+
+    def test_binding_error_non_int_first_arg_is_not_dead(self):
+        self.assertFalse(self._pred(BindingLikeError("EBADF", "dead connection")))
+
+    def test_binding_error_empty_args_is_not_dead(self):
+        self.assertFalse(self._pred(BindingLikeError()))
+
+    def test_binding_error_other_errno_is_not_dead(self):
+        self.assertFalse(
+            self._pred(BindingLikeError(errno.E2BIG, "Argument list too long"))
+        )
+
+    def test_binding_error_shape_of_the_real_module_is_dead(self):
+        """When the importable module exposes the binding's real ``Error``
+        (a ``RuntimeError`` subclass, no ``.errno`` attribute), it must be
+        the class the predicate recognizes."""
+        # Use the stub module (not the per-test MagicMock): the predicate's
+        # _xs_error_class() resolves the live module, not the mock.
+        real_error = getattr(sys.modules.get("xen.lowlevel.xs"), "Error", None)
+        if real_error is None:
+            self.skipTest("the importable module exposes no Error class (pure stub)")
+        self.assertTrue(issubclass(real_error, RuntimeError))
+        e = real_error(errno.EINVAL, "dead connection")
+        self.assertIsNone(getattr(e, "errno", None))
+        self.assertTrue(self._pred(e))

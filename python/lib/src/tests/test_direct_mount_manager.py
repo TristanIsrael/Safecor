@@ -1138,7 +1138,10 @@ class FakeChannelXS:
         prefix = path.rstrip("/")
         subtree = [k for k in self.tree if k == prefix or k.startswith(prefix + "/")]
         if not subtree:
-            raise OSError(f"node {path} does not exist")
+            # Mirror the emulator fake (which in turn mirrors the real
+            # binding): an ``Error`` (``RuntimeError`` subclass), not an
+            # ``OSError``.
+            raise RuntimeError(f"node {path} does not exist")
         for key in subtree:
             del self.tree[key]
         for wpath, token in list(self.watches):

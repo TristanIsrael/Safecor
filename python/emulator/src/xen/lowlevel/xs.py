@@ -40,6 +40,22 @@ def notify(path: str, token: str) -> None:
         _events.append((path, token))
 
 
+class Error(RuntimeError):
+    """Mirror of the real binding's ``Error`` (a ``RuntimeError`` subclass).
+
+    The real C binding raises this class with ``args == (errno, message)``,
+    carries **no** ``.errno`` attribute and its ``str()`` is the tuple
+    (e.g. ``(22, 'Invalid argument')``).  The library must recognize this
+    shape (run 25 finding D1), so this fake reproduces it exactly.
+    """
+
+
+def _error(errno_val: int, message: str) -> Error:
+    """Builds the binding-shaped error (``str(e)`` = the tuple)."""
+
+    return Error(errno_val, message)
+
+
 class xs:
     """An in-memory XenStore connection."""
 
@@ -71,7 +87,7 @@ class xs:
     def write(self, txn: int, path: str, value: str) -> None:
         # Mirror libxenstore: an empty path component is rejected.
         if "//" in path:
-            raise OSError("invalid path")
+            raise _error(22, "invalid path")  # EINVAL
         with _lock:
             _tree[path] = value
 
@@ -82,7 +98,8 @@ class xs:
     def remove(self, txn: int, path: str) -> None:
         """Deletes a node and its whole subtree (libxenstore ``xs_remove``).
 
-        Raises ``OSError`` when the node does not exist, like the binding.
+        Raises ``Error`` (the binding's ``RuntimeError`` subclass) when the
+        node does not exist, like the binding.
         Enqueues watch events for every watch attached to the deleted path
         itself or to one of its ancestors (a watch on a directory fires
         when a node under it is deleted; the watches of the deleted
@@ -93,7 +110,7 @@ class xs:
             prefix = path.rstrip("/")
             subtree = [k for k in _tree if k == prefix or k.startswith(prefix + "/")]
             if not subtree:
-                raise OSError(f"node {path} does not exist")
+                raise _error(22, f"node {path} does not exist")  # EINVAL
             for key in subtree:
                 del _tree[key]
             for wpath, token in list(_watches):

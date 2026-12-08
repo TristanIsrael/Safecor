@@ -24,6 +24,38 @@ import xen.lowlevel.xs as xapi
 from . import SysLogger
 
 
+def _xs_error_class():
+    """The binding's own error class, or ``None`` when it is missing.
+
+    The real C binding (``xen.lowlevel.xs.Error``) is a ``RuntimeError``
+    subclass whose ``args`` are ``(errno, message)`` and which carries
+    **no** ``.errno`` attribute (run 25 finding D1).  The emulator's
+    fake mirrors the class shape, but a pure stub (dev machines,
+    ``conftest.py``) may expose no error class at all; the predicate
+    falls back to the ``OSError`` branch only in that case.
+
+    Resolved through the live ``xapi`` module (not captured at import
+    time) so that tests patching ``_xenstore.xapi`` are honored.  When
+    ``xapi`` is a mock (unit tests), ``xapi.Error`` is an auto-generated
+    child mock, not a type — in that case fall back to the real module
+    from ``sys.modules``.
+    """
+
+    err = getattr(xapi, "Error", None)
+    if isinstance(err, type):
+        return err
+    # The xapi module is mocked (unit tests): resolve the error class
+    # from the real module in sys.modules.
+    import sys
+
+    mod = sys.modules.get("xen.lowlevel.xs")
+    if mod is not None:
+        err = getattr(mod, "Error", None)
+        if isinstance(err, type):
+            return err
+    return None
+
+
 class XsDomain(Enum):
     """Well-known XenStore domain aliases."""
 
@@ -371,12 +403,31 @@ class XenStore:
         XenStore process restarted, the kernel channel torn down) fails
         with EBADF or EINVAL; other errors (a transient E2BIG at boot,
         ...) go through the regular backoff path.
+
+        The binding reports these errors in two shapes: as a ``RuntimeError``
+        subclass, its own ``Error`` class (``args`` = ``(errno, message)``,
+        no ``.errno`` attribute — run 25 finding D1) and, where it surfaces
+        a plain ``OSError``, with a standard ``.errno``.  Both shapes are
+        accepted; any other exception (a plain ``RuntimeError``, an
+        ``OSError`` with another errno, an ``Error`` whose first argument
+        is not one of the two errnos) is not a dead-handle signal.
         """
 
-        return isinstance(exc, OSError) and exc.errno in (
-            errno.EBADF,
-            errno.EINVAL,
-        )
+        dead_errnos = (errno.EBADF, errno.EINVAL)
+        if isinstance(exc, OSError):
+            return exc.errno in dead_errnos
+        xs_error = _xs_error_class()
+        if xs_error is not None and isinstance(exc, xs_error):
+            # The binding sets the errno as the bare first argument
+            # (``e.args == (errno_int, message, ...)``); require it to be
+            # exactly one of the two errnos — anything else (a non-int or
+            # empty ``args``) is not a dead-handle signal.
+            return (
+                len(exc.args) > 0
+                and type(exc.args[0]) is int
+                and exc.args[0] in dead_errnos
+            )
+        return False
 
     def __recover_dead_handle(
         self, logger: SysLogger, exc: Exception, death_times: list[float]
