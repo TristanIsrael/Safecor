@@ -1,0 +1,33 @@
+# Run 26 — xenstore-ls -f /local/domain/system/vchan
+# Captured on Dom0, ~17:55 UTC (post-§5-replug + post-recovery, pre-§7 forced clamav restart)
+# NOTE: no pre-replug capture was taken; the byte-identical before/after comparison is LIMITED.
+# The vchan channels are per-Domain and unaffected by a USB replug; domids are stable.
+
+/local/domain/system/vchan/sys-usb = ""
+/local/domain/system/vchan/sys-usb/msg = ""
+/local/domain/system/vchan/sys-usb/msg/ring-ref = "9"
+/local/domain/system/vchan/sys-usb/msg/event-channel = "21"
+/local/domain/system/vchan/sys-usb/tty = ""
+/local/domain/system/vchan/sys-usb/tty/ring-ref = "8"
+/local/domain/system/vchan/sys-usb/tty/event-channel = "46"
+/local/domain/system/vchan/sys-usb/input = ""
+/local/domain/system/vchan/sys-usb/input/ring-ref = "10"
+/local/domain/system/vchan/sys-usb/input/event-channel = "45"
+/local/domain/system/vchan/saphir-gui = ""
+/local/domain/system/vchan/saphir-gui/msg = ""
+/local/domain/system/vchan/saphir-gui/msg/ring-ref = "11"
+/local/domain/system/vchan/saphir-gui/msg/event-channel = "70"
+/local/domain/system/vchan/saphir-av-clamav = ""
+/local/domain/system/vchan/saphir-av-clamav/msg = ""
+/local/domain/system/vchan/saphir-av-clamav/msg/ring-ref = "12"
+/local/domain/system/vchan/saphir-av-clamav/msg/event-channel = "72"
+/local/domain/system/vchan/saphir-av-clamav/sftp = ""
+/local/domain/system/vchan/saphir-av-clamav/sftp/ring-ref = "263"
+/local/domain/system/vchan/saphir-av-clamav/sftp/event-channel = "26"
+/local/domain/system/vchan/saphir-av-eset = ""
+/local/domain/system/vchan/saphir-av-eset/msg = ""
+/local/domain/system/vchan/saphir-av-eset/msg/ring-ref = "13"
+/local/domain/system/vchan/saphir-av-eset/msg/event-channel = "96"
+/local/domain/system/vchan/saphir-av-eset/sftp = ""
+/local/domain/system/vchan/saphir-av-eset/sftp/ring-ref = "264"
+/local/domain/system/vchan/saphir-av-eset/sftp/event-channel = "27"
