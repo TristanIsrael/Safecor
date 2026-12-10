@@ -725,6 +725,17 @@ class SysUsbController:
         self.__channels_thread_started = False
         self.__supervisor_thread_started = False
 
+        # Shared XenStore connection (lazily created, stopped on shutdown).
+        # Replaces the per-call XenStore() construction that flooded the Xen
+        # WRL (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7).
+        self.__xs: Optional[XenStore] = None
+        # Guards the lazy creation of the shared XenStore connection
+        # (check-then-act race: two threads must not build two connections).
+        self.__xs_lock = threading.Lock()
+        # Per-domain watch state: name -> threading.Event (set when the
+        # domid appears or changes in the Dom0 XenStore cache).
+        self.__domid_watches: dict[str, threading.Event] = {}
+
         # One-shot my_config query (see __query_direct_mount_domains).
         # __my_config_query_lock pins the ownership of the two shared
         # fields below: at most one query is in flight at a time, and the
@@ -747,6 +758,29 @@ class SysUsbController:
     def __del__(self):
         self.__can_run = False
 
+    def __get_xs(self) -> Optional[XenStore]:
+        """Returns the shared XenStore connection, creating it on first use.
+
+        A single connection is reused for the lifetime of the controller
+        (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7): the previous per-call
+        ``XenStore()`` construction opened a new XenStore connection on every
+        read, flooding the Xen WRL.  Returns ``None`` when XenStore is not
+        available (import failure) or the connection cannot be established.
+
+        Note: a dead shared connection stalls all consumers during the FS-1
+        rebuild backoff (bounded, self-healing) — accepted trade-off vs
+        per-call connections (wrl-flood-source-code).
+        """
+        if XenStore is None:
+            return None
+        with self.__xs_lock:
+            if self.__xs is None:
+                try:
+                    self.__xs = XenStore()
+                except Exception:
+                    return None
+        return self.__xs
+
     def start(self):
         self.mqtt_client.on_connected = self.__on_mqtt_connected
         self.mqtt_client.on_message = self.__on_mqtt_message
@@ -759,6 +793,21 @@ class SysUsbController:
         self.__can_run = False
         InputsDaemon().stop()
         self.__shutdown_direct_mount()
+        self.__stop_xs()
+
+    def __stop_xs(self) -> None:
+        """Stops and releases the shared XenStore connection.
+
+        Idempotent: safe to call multiple times (stop() and
+        __shutdown_direct_mount both call it).  The XenStore reader thread
+        is a daemon thread; stop() sets its flag so it exits cleanly.
+        """
+        if self.__xs is not None:
+            try:
+                self.__xs.stop()
+            except Exception:
+                pass
+            self.__xs = None
 
     def __on_mqtt_connected(self):
         Logger().setup("USB controller", self.mqtt_client)
@@ -1272,35 +1321,85 @@ class SysUsbController:
 
         The cache at ``/local/domain/system/domids/<name>`` is the
         authoritative domid source for a DomU (ADR 0006), read through the
-        XenStore class (no CLI subprocess).  Non-blocking (NFR-1 compliant):
-        a single read, ``None`` when the entry is not present or XenStore is
-        unavailable.
+        shared XenStore connection (no CLI subprocess, no per-call
+        connection — wrl-flood-source-code FS-3/FS-5).  Non-blocking
+        (NFR-1 compliant): a single read, ``None`` when the entry is not
+        present or XenStore is unavailable.
         """
-        if XenStore is None:
+        xs = self.__get_xs()
+        if xs is None:
             return None
         try:
-            raw = XenStore().read("system", f"domids/{name}")
+            raw = xs.read("system", f"domids/{name}")
             if raw:
                 return int(raw.strip())
         except Exception:
             pass
         return None
 
-    def __wait_for_domid(
-        self, name: str, timeout: float = 60.0, interval: float = 1.0
-    ) -> int | None:
-        """Polls for a domain's domid until it is found or timeout elapses.
+    def __register_domid_watch(self, name: str) -> None:
+        """Registers a XenStore watch on the domain's domid cache entry.
+
+        The watch is idempotent: calling it again for the same domain is a
+        no-op (the XenStore monitor re-synchronizes watches internally).
+        The callback runs on the XenStore reader thread: it updates the
+        cached domid and sets the per-domain event so that a concurrent
+        ``__wait_for_domid`` call is released immediately (wrl-flood-source-
+        code FS-3: watch-driven update instead of 1 s polling).
+        """
+        if name in self.__domid_watches:
+            return
+        event = threading.Event()
+        self.__domid_watches[name] = event
+
+        def _on_domid_change(raw: Optional[str]) -> None:
+            if raw is not None:
+                try:
+                    self.__channels_domids[name] = int(raw.strip())
+                except (ValueError, AttributeError):
+                    return
+            event.set()
+
+        xs = self.__get_xs()
+        if xs is None:
+            return
+        try:
+            xs.monitor("system", f"domids/{name}", name, _on_domid_change)
+        except Exception:
+            pass
+
+    def __wait_for_domid(self, name: str, timeout: float = 60.0) -> int | None:
+        """Waits for a domain's domid (watch-driven, bounded timeout).
 
         Runs in the dedicated channel thread (blocking is allowed).
+        First checks the cache; if the domid is not present, registers a
+        XenStore watch (if not already registered), then performs a single
+        initial read of the Dom0 domid cache: on a normal boot Dom0 has
+        already registered the domid (at domain creation, before the
+        channel thread arms the watch) and the watch never fires (a XenStore
+        watch only triggers on change), so the initial read is the only
+        way to obtain an already-present domid.  The watch covers the late
+        appearance on slow boots: if the initial read finds nothing, blocks
+        on the per-domain event until the watch fires or *timeout* elapses.
         Returns the domid when found, or None on timeout.
+
+        Replaces the previous 1 s polling loop (wrl-flood-source-code
+        FS-3/FS-5/FS-6/FS-7): the XenStore watch delivers the domid
+        change immediately without repeated XenStore reads.
         """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            domid = self.__read_cached_domid(name)
-            if domid is not None:
-                return domid
-            time.sleep(interval)
-        return None
+        domid = self.__channels_domids.get(name)
+        if domid is not None:
+            return domid
+        self.__register_domid_watch(name)
+        domid = self.__read_cached_domid(name)
+        if domid is not None:
+            self.__channels_domids[name] = domid
+            return domid
+        event = self.__domid_watches.get(name)
+        if event is not None:
+            event.wait(timeout)
+            event.clear()
+        return self.__channels_domids.get(name)
 
     def __start_direct_mount_channels(self) -> None:
         """Starts the SFTP channels of the direct_mount domains (dedicated thread).
@@ -1313,9 +1412,10 @@ class SysUsbController:
         stays unknown (None) and the channel supervisor takes over: it
         retries the query once per tick until the topology is known, then
         starts the channels itself. The domid of each domain is fetched with
-        a bounded wait (1 s interval, 60 s per domain timeout): Dom0
+        a bounded wait (watch-driven, 60 s per domain timeout): Dom0
         registers the domids at domain creation, which may happen after the
-        channel thread begins on slow boots.
+        channel thread begins on slow boots.  The XenStore watch delivers
+        the domid change immediately (wrl-flood-source-code FS-3).
         If a domid is not found after the timeout, the channel is skipped with
         an ERROR event naming the domain, and the component stays STARTING.
         After all channels are started, a liveness verification (pidfiles +
@@ -1344,6 +1444,12 @@ class SysUsbController:
             self.__log_channel_event("No domain with direct_mount in the topology")
             self.__set_direct_mount_state(ComponentState.READY)
             return
+
+        # Arm the XenStore watches for every direct_mount domain so that
+        # __wait_for_domid is released immediately when a domid appears
+        # (wrl-flood-source-code FS-3).
+        for name, _ in pairs:
+            self.__register_domid_watch(name)
 
         failures: list[str] = []
 
@@ -1518,28 +1624,21 @@ class SysUsbController:
             time.sleep(CHANNEL_SUPERVISOR_INTERVAL)
 
     def __update_cached_domids(self, pairs: list[tuple[str, MountMode]]) -> None:
-        """Reads the live domids from the Dom0 cache and updates the cache dict.
+        """Ensures XenStore watches are armed for every direct_mount domain.
 
-        The authoritative domid source for a DomU (sys-usb) is the Dom0 cache at
-        ``/local/domain/system/domids/<name>``, read through the XenStore class
-        (see ``__read_cached_domid``).  A DomU cannot read sibling domains'
-        ``/local/domain/<N>/name`` (per-domain xenstore grants), so the Xen tree
-        scan used on Dom0 (create-vchan-tunnels.py, ADR 0006) is not available
-        here.
+        The domid cache is now updated by the XenStore watch callbacks
+        (``__register_domid_watch``) instead of periodic reads
+        (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7).  This method is a
+        no-op when the watches are already armed; it registers a watch for
+        any domain that does not have one yet (e.g. the topology was
+        learned by the supervisor after the startup thread already ran).
 
         ``pairs`` is the cached direct_mount topology (see
         ``__channel_supervisor``) — the topology is known, so no my_config
         query is issued here.
-
-        Idempotent: only overwrites when the new value differs.  A None
-        result (domain not yet in cache) keeps the last known value — the
-        domain may have been rebooted and its new domid is still propagating.
         """
         for name, _ in pairs:
-            domid = self.__read_cached_domid(name)
-            current = self.__channels_domids.get(name)
-            if domid is not None and domid != current:
-                self.__channels_domids[name] = domid
+            self.__register_domid_watch(name)
 
     def __reconcile_channels(self, pairs: list[tuple[str, MountMode]]) -> None:
         """Reconciles active channels against live Xenstore.

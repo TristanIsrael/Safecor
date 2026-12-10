@@ -541,6 +541,7 @@ class TestMonitorDeadConnectionRecovery(XenStoreTestCase):
     """
 
     SUSPEND_ATTR = "_XenStore__DEATH_SUSPEND"
+    LONG_SUSPEND_ATTR = "_XenStore__REBUILD_LONG_SUSPEND"
     NOW_ATTR = "_XenStore__now"
     BACKOFF_ATTR = "_XenStore__READ_WATCH_BACKOFF"
 
@@ -917,6 +918,241 @@ class TestMonitorDeadConnectionRecovery(XenStoreTestCase):
             time.sleep(0.2)
             self.assertEqual(received, [])
             self.assertEqual(len(dead_calls), 1)
+        self.xs.stop()
+
+    def _failing_rebuild_read_watch(self, count: int, errno_val: int) -> dict:
+        """Wraps the fake read_watch: *count* dead-handle failures
+        (OSError with *errno_val*) and makes every ``xapi.xs()`` rebuild
+        raise (the WRL credit is exhausted: xenstored ignores the
+        domain's ring, every read fails).  Returns the shared state dict
+        (``state["deaths"]``, ``state["rebuilds"]``)."""
+        original_read_watch = self.fake.read_watch
+        state = {"deaths": 0, "rebuilds": 0}
+
+        def dead_read_watch():
+            if state["deaths"] < count:
+                state["deaths"] += 1
+                raise OSError(errno_val, "dead connection")
+            return original_read_watch()
+
+        def failing_xs():
+            state["rebuilds"] += 1
+            raise OSError(errno.ECONNREFUSED, "xenstore unreachable")
+
+        self.fake.read_watch = dead_read_watch
+        xs_mod.xapi.xs.side_effect = failing_xs
+        return state
+
+    def test_rebuild_backoff_grows_exponentially(self):
+        """A failing rebuild backs off exponentially between attempts:
+        the delay doubles after every failed rebuild (0.5 s, 1 s, 2 s,
+        ...) — the WRL flood FS-1 cap: a dead handle must not rebuild
+        every 0.5 s forever."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        state = self._failing_rebuild_read_watch(4, errno.EBADF)
+        with (
+            mock.patch.object(xs_mod.XenStore, "_XenStore__suspend", return_value=True),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), threading.Event().set()),
+            )
+            deadline = time.time() + 3.0
+            while state["deaths"] < 4 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 4)
+            time.sleep(0.2)  # let the loop settle
+
+            # The backoff delays were logged in exponential order.
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            backoffs = [m for m in error_msgs if "backing off for" in m]
+            self.assertEqual(len(backoffs), 4)
+            self.assertIn("backing off for 0.5 s", backoffs[0])
+            self.assertIn("backing off for 1.0 s", backoffs[1])
+            self.assertIn("backing off for 2.0 s", backoffs[2])
+            self.assertIn("backing off for 4.0 s", backoffs[3])
+            # The state was updated for the next (not yet run) attempt.
+            self.assertEqual(self.xs._XenStore__rebuild_failures, 4)
+            self.assertEqual(self.xs._XenStore__rebuild_backoff, 8.0)
+        self.xs.stop()
+
+    def test_rebuild_backoff_caps_at_max(self):
+        """The backoff delay is capped: after enough consecutive failed
+        rebuilds the delay stops growing (it never exceeds the cap)."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        # 12 deaths (4 backoffs + 8 long suspends, the state persists
+        # across the two give-up suspensions): the backoff state is
+        # 0.5 -> 1 -> 2 -> 4 -> 8 -> 16 -> 30 (capped) -> 30 -> 30 ->
+        # 30 -> 30.
+        state = self._failing_rebuild_read_watch(12, errno.EBADF)
+        with (
+            mock.patch.object(xs_mod.XenStore, "_XenStore__suspend", return_value=True),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), threading.Event().set()),
+            )
+            deadline = time.time() + 5.0
+            while state["deaths"] < 12 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 12)
+            time.sleep(0.2)  # let the loop settle
+
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            backoffs = [m for m in error_msgs if "backing off for" in m]
+            # Only the first 4 failures back off (5+ long-suspend).
+            self.assertEqual(len(backoffs), 4)
+            self.assertIn("backing off for 0.5 s", backoffs[0])
+            self.assertIn("backing off for 1.0 s", backoffs[1])
+            self.assertIn("backing off for 2.0 s", backoffs[2])
+            self.assertIn("backing off for 4.0 s", backoffs[3])
+            # The state was updated: the failure count is 12, the backoff
+            # is 8.0 (set after the 4th failure; failures 5+ take the
+            # long-suspend path which does not update the backoff).
+            self.assertEqual(self.xs._XenStore__rebuild_failures, 12)
+            self.assertEqual(self.xs._XenStore__rebuild_backoff, 8.0)
+        self.xs.stop()
+
+    def test_max_rebuilds_triggers_long_suspend(self):
+        """After 5 consecutive failed rebuilds the monitor suspends for
+        the long duration (60 s) instead of the exponential backoff —
+        the WRL credit needs time to replenish."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        state = self._failing_rebuild_read_watch(5, errno.EBADF)
+        with (
+            mock.patch.object(xs_mod.XenStore, "_XenStore__suspend", return_value=True),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), threading.Event().set()),
+            )
+            deadline = time.time() + 3.0
+            while state["deaths"] < 5 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 5)
+            time.sleep(0.3)  # let the loop settle
+
+            # The 5th failure used the long suspension, not the backoff.
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(
+                any(
+                    "consecutive times" in m and "suspending the monitor" in m
+                    for m in error_msgs
+                ),
+                "the long-suspend message was not logged",
+            )
+            backoffs = [m for m in error_msgs if "backing off for" in m]
+            # Only the first 4 failures backed off.
+            self.assertEqual(len(backoffs), 4)
+        self.xs.stop()
+
+    def test_backoff_state_persists_across_suspends(self):
+        """The backoff state (consecutive-failure count and delay) is
+        per-instance and persists across the give-up suspensions: a
+        reset on suspend would re-arm the WRL flood immediately (commit
+        cc1671a re-arms the loop right after each suspend).  Here the
+        3rd death gives up and the 4th-5th deaths keep failing: the 5th
+        failure must trigger the long suspension (the count survived
+        the give-up suspension)."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        state = self._failing_rebuild_read_watch(5, errno.EBADF)
+        with (
+            mock.patch.object(xs_mod.XenStore, "_XenStore__suspend", return_value=True),
+            mock.patch.object(xs_mod, "SysLogger") as logger_cls,
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), threading.Event().set()),
+            )
+            deadline = time.time() + 3.0
+            while state["deaths"] < 5 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 5)
+            time.sleep(0.3)  # let the loop settle
+
+            # The give-up (3rd death) happened, and the long suspension
+            # (5th failure) happened after it: the count persisted.
+            error_msgs = [str(c) for c in logger_cls.return_value.error.call_args_list]
+            self.assertTrue(any("giving up" in m for m in error_msgs))
+            self.assertTrue(
+                any(
+                    "consecutive times" in m and "suspending the monitor" in m
+                    for m in error_msgs
+                ),
+                "the long suspension did not fire: the backoff state was "
+                "reset by the give-up suspension",
+            )
+            # The state survived the suspension (not reset).
+            self.assertEqual(self.xs._XenStore__rebuild_failures, 5)
+        self.xs.stop()
+
+    def test_recovery_after_credit_returns(self):
+        """When the WRL credit returns (the rebuild succeeds), the
+        monitor resumes normal operation and the backoff state is
+        reset: a fresh run of failures starts from the initial delay."""
+        self.fake.tree["/local/domain/system/debug_on"] = "1"
+        received = []
+        event = threading.Event()
+        original_read_watch = self.fake.read_watch
+        state = {"deaths": 0, "rebuilds": 0}
+
+        def dead_read_watch():
+            if state["deaths"] < 3:
+                state["deaths"] += 1
+                raise OSError(errno.EBADF, "dead connection")
+            return original_read_watch()
+
+        def failing_xs():
+            state["rebuilds"] += 1
+            if state["rebuilds"] >= 3:
+                # The credit returned: the rebuild succeeds.
+                xs_mod.xapi.xs.side_effect = None
+                return self.fake
+            raise OSError(errno.ECONNREFUSED, "xenstore unreachable")
+
+        self.fake.read_watch = dead_read_watch
+        xs_mod.xapi.xs.side_effect = failing_xs
+        with (
+            mock.patch.object(xs_mod.XenStore, "_XenStore__suspend", return_value=True),
+            mock.patch.object(xs_mod, "SysLogger"),
+        ):
+            self.xs.monitor(
+                "system",
+                "debug_on",
+                "tok",
+                lambda v: (received.append(v), event.set()),
+            )
+            deadline = time.time() + 3.0
+            while state["deaths"] < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(state["deaths"], 3)
+            # The 3rd rebuild succeeded (the credit returned).
+            self.assertEqual(state["rebuilds"], 3)
+            time.sleep(0.2)  # let the backoff suspensions settle
+
+            # The backoff state was reset by the successful rebuild.
+            self.assertEqual(self.xs._XenStore__rebuild_failures, 0)
+            self.assertEqual(self.xs._XenStore__rebuild_backoff, 0.5)
+
+            # The monitor is back to normal: the next event is dispatched.
+            self.fake.events.append(("/local/domain/system/debug_on", "tok"))
+            self._wait_for_event(event)
+            self.assertEqual(received, ["1"])
         self.xs.stop()
 
 

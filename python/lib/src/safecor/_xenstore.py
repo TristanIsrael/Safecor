@@ -97,6 +97,22 @@ class XenStore:
     #: Seconds the monitor is suspended between a give-up and its re-arm
     #: (a fresh connection and a resynchronization of the watches).
     __DEATH_SUSPEND = 30.0
+    #: Seconds the monitor is suspended after a run of consecutive failed
+    #: rebuilds (the WRL credit is exhausted: xenstored ignores the
+    #: domain's ring, every read fails and every rebuild is wasted —
+    #: the loop must back off, issue #280 / WRL flood FS-1).
+    __REBUILD_LONG_SUSPEND = 60.0
+    #: Consecutive failed rebuilds tolerated before the long suspension
+    #: (the backoff state is per-instance and persists across the
+    #: give-up suspensions — a reset on suspend would re-arm the flood).
+    __REBUILD_MAX_CONSECUTIVE = 5
+    #: First delay (seconds) between two rebuild attempts: it doubles
+    #: after every failed rebuild, capped at ``__REBUILD_BACKOFF_MAX``.
+    __REBUILD_BACKOFF_START = 0.5
+    #: Backoff factor between two rebuild attempts.
+    __REBUILD_BACKOFF_FACTOR = 2.0
+    #: Maximum delay (seconds) between two rebuild attempts.
+    __REBUILD_BACKOFF_MAX = 30.0
 
     def __init__(self):
         self.__xs = xapi.xs()
@@ -114,6 +130,14 @@ class XenStore:
         # level: while a token is in this set, its subsequent errors are
         # logged at debug level at most (cleared on a successful dispatch).
         self.__tokens_in_error: set = set()
+        # Rebuild backoff state (WRL flood FS-1): consecutive failed
+        # rebuilds and the current delay between rebuild attempts.  The
+        # state is per-instance and deliberately **not** reset by a
+        # give-up suspension (commit cc1671a re-arms the loop right
+        # after each suspend: a reset there would re-arm the flood
+        # immediately).  It is reset only by a successful rebuild.
+        self.__rebuild_failures = 0
+        self.__rebuild_backoff = self.__REBUILD_BACKOFF_START
 
     def read(self, domain_name: str, key: str) -> Optional[str]:
         """Reads a key of a domain's XenStore subtree.
@@ -259,8 +283,15 @@ class XenStore:
         monitor gives up: *on_dead* (if given) is invoked once on the
         reader thread, the loop is suspended for 30 s and re-arms (fresh
         connection + resync); every following give-up repeats the cycle.
-        A failing rebuild (the XenStore service is still down) suspends
-        the loop for the same duration before retrying.  Callers that
+        A failing rebuild (the WRL credit is exhausted or the XenStore
+        service is still down) backs off before the next attempt: the
+        delay doubles after every failed rebuild (0.5 s, 1 s, 2 s, ...
+        capped at 30 s) and after 5 consecutive failed rebuilds the
+        loop is suspended for 60 s instead.  The backoff state persists
+        across the give-up suspensions (a reset there would re-arm the
+        WRL flood immediately, issue #280 / WRL flood FS-1) and is
+        reset only by a successful rebuild or a successful ``read_watch``.
+        Callers that
         own the registration can use *on_dead* to resynchronize their own
         state (and re-register on a fresh instance): the invocation runs
         on the reader thread and must be fast (flag-only).
@@ -324,6 +355,10 @@ class XenStore:
         within 60 s, the monitor gives up: the ``on_dead`` callback is
         invoked once, the loop is suspended for 30 s and re-arms (fresh
         connection + resync), repeated for every following give-up.
+        A failing rebuild backs off exponentially between attempts and,
+        after 5 consecutive failures, suspends the loop for 60 s
+        instead (the backoff state persists across the give-up
+        suspensions — see :meth:`monitor`).
         """
 
         self.__monitoring_running = True
@@ -364,6 +399,11 @@ class XenStore:
                 self.__resync_all_watches()
                 continue
             read_watch_failures = 0
+            # A successful read_watch means the connection is alive and
+            # the WRL credit is not exhausted: reset the rebuild backoff
+            # (the consecutive-failure count and the delay).
+            self.__rebuild_failures = 0
+            self.__rebuild_backoff = self.__REBUILD_BACKOFF_START
 
             if not self.__can_run:
                 # stop() was called while waiting: drop the event.
@@ -438,9 +478,15 @@ class XenStore:
         within 60 s, the monitor gives up — the ``on_dead`` callback
         (if any) is invoked once, the loop is suspended for 30 s and the
         window is reset.  The connection is then rebuilt (a fresh
-        ``xs()`` handle, the watches resynchronized); a failing rebuild
-        (the XenStore service is still down) suspends the loop for the
-        same duration before the retry.
+        ``xs()`` handle, the watches resynchronized).  A failing rebuild
+        (the WRL credit is exhausted, or the XenStore service is still
+        down) backs off before the next attempt: the delay doubles after
+        every failed rebuild (0.5 s, 1 s, 2 s, ... capped at 30 s) and
+        after 5 consecutive failed rebuilds the loop is suspended for
+        60 s instead.  The backoff state is per-instance and persists
+        across the give-up suspensions (a reset there would re-arm the
+        WRL flood immediately — issue #280 / WRL flood FS-1); it is
+        reset only by a successful rebuild.
 
         Args:
             logger: The instance's logger.
@@ -476,12 +522,45 @@ class XenStore:
             death_times.clear()
 
         if not self.__rebuild(logger):
-            logger.error(
-                "the XenStore connection could not be rebuilt; suspending "
-                f"the monitor for {self.__DEATH_SUSPEND:.0f} s"
-            )
-            if not self.__suspend():
-                return False
+            # The rebuild failed (the WRL credit is exhausted: xenstored
+            # ignores the domain's ring, or the XenStore service is down).
+            # Back off before the next attempt — the backoff state is
+            # per-instance and persists across the give-up suspensions
+            # (a reset on suspend would re-arm the flood immediately,
+            # issue #280 / WRL flood FS-1):
+            # - the delay doubles after every failed rebuild
+            #   (0.5 s, 1 s, 2 s, ... capped at __REBUILD_BACKOFF_MAX);
+            # - after __REBUILD_MAX_CONSECUTIVE consecutive failures the
+            #   monitor suspends for __REBUILD_LONG_SUSPEND instead (the
+            #   credit needs time to replenish);
+            # - a successful rebuild resets the state.
+            self.__rebuild_failures += 1
+            if self.__rebuild_failures >= self.__REBUILD_MAX_CONSECUTIVE:
+                logger.error(
+                    f"the XenStore connection could not be rebuilt "
+                    f"{self.__rebuild_failures} consecutive times; "
+                    f"suspending the monitor for "
+                    f"{self.__REBUILD_LONG_SUSPEND:.0f} s before retrying"
+                )
+                if not self.__suspend(self.__REBUILD_LONG_SUSPEND):
+                    return False
+            else:
+                logger.error(
+                    "the XenStore connection could not be rebuilt; "
+                    f"backing off for {self.__rebuild_backoff:.1f} s "
+                    f"before the next attempt"
+                )
+                if not self.__suspend(self.__rebuild_backoff):
+                    return False
+                self.__rebuild_backoff = min(
+                    self.__rebuild_backoff * self.__REBUILD_BACKOFF_FACTOR,
+                    self.__REBUILD_BACKOFF_MAX,
+                )
+        else:
+            # The connection is usable again: the backoff state is reset
+            # (a fresh run of failures starts from the initial delay).
+            self.__rebuild_failures = 0
+            self.__rebuild_backoff = self.__REBUILD_BACKOFF_START
         return True
 
     def __rebuild(self, logger: SysLogger) -> bool:
@@ -516,18 +595,26 @@ class XenStore:
         self.__resync_all_watches()
         return True
 
-    def __suspend(self) -> bool:
-        """Suspends the reader loop for ``__DEATH_SUSPEND`` seconds.
+    def __suspend(self, duration: Optional[float] = None) -> bool:
+        """Suspends the reader loop for *duration* seconds.
+
+        Defaults to ``__DEATH_SUSPEND`` (the give-up suspension); the
+        rebuild backoff passes its own delay (the exponential backoff
+        delay or ``__REBUILD_LONG_SUSPEND``).
 
         The suspension is interrupted by ``stop()``: when it is called
         while the loop is suspended, the loop ends (no re-arm).
+
+        Args:
+            duration: The suspension length in seconds; ``None`` (the
+                default) uses ``__DEATH_SUSPEND``.
 
         Returns:
             True when the loop must continue, False when ``stop()`` was
             called during the suspension.
         """
 
-        remaining = self.__DEATH_SUSPEND
+        remaining = self.__DEATH_SUSPEND if duration is None else duration
         while remaining > 0 and self.__can_run:
             time.sleep(min(0.5, remaining))
             remaining -= 0.5

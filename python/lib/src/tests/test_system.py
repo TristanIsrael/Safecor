@@ -40,6 +40,10 @@ class TestSystem(unittest.TestCase):
 
     def setUp(self):
         os.environ["MOCK_LIBVIRT"] = "1"
+        # Reset the shared XenStore connection (class-level cache) so that
+        # each test starts with a clean state (wrl-flood-source-code
+        # FS-3/FS-5/FS-6/FS-7).
+        System._System__xs = None
 
     def test_get_platform_cpu_count(self):
         self.assertEqual(System().get_platform_cpu_count(), 16)
@@ -496,6 +500,96 @@ class TestSystem(unittest.TestCase):
             self.assertEqual(domid2, 5)
             self.assertEqual(xs.return_value.read_path.call_count, 1)
         # Cleanup
+        System._System__current_domid = None
+
+
+class TestSystemXenStoreConnectionReuse(unittest.TestCase):
+    """Shared XenStore connection in System (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7).
+
+    A single XenStore instance is created on first use and reused for the
+    lifetime of the process (System is a Singleton).
+    """
+
+    def setUp(self):
+        # Reset the shared XenStore instance before each test.
+        System._System__xs = None
+
+    def tearDown(self):
+        System._System__xs = None
+
+    def test_get_xs_creates_once(self):
+        """First call creates the connection; subsequent calls reuse it."""
+        with patch("safecor._system.XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            first = System()._System__get_xs()
+            self.assertIs(first, instance)
+            xs_cls.assert_called_once()
+            second = System()._System__get_xs()
+            self.assertIs(second, instance)
+            xs_cls.assert_called_once()
+
+    def test_get_xs_returns_none_when_unavailable(self):
+        """XenStore import failure → _System__get_xs returns None."""
+        with patch("safecor._system.XenStore", None):
+            self.assertIsNone(System()._System__get_xs())
+
+    def test_get_xs_returns_none_on_error(self):
+        """XenStore() raises → None, no instance stored."""
+        with patch("safecor._system.XenStore") as xs_cls:
+            xs_cls.side_effect = Exception("no xenstore")
+            self.assertIsNone(System()._System__get_xs())
+            self.assertIsNone(System._System__xs)
+
+    def test_read_own_domid_uses_shared_connection(self):
+        """__read_own_domid reads through the shared XenStore instance."""
+        with patch("safecor._system.XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            instance.read_path.return_value = "5"
+            domid = System()._System__read_own_domid()
+            self.assertEqual(domid, 5)
+            instance.read_path.assert_called_once_with("/local/domain/0/domid")
+            xs_cls.assert_called_once()
+
+    def test_get_screen_rotation_uses_shared_connection(self):
+        """get_screen_rotation reads through the shared XenStore instance."""
+        System._System__rotation = -1
+        with patch("safecor._system.XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            instance.read_path.return_value = "90"
+            rotation = System().get_screen_rotation()
+            self.assertEqual(rotation, 90)
+            instance.read_path.assert_called_once_with(
+                "/local/domain/system/screen_rotation"
+            )
+            xs_cls.assert_called_once()
+        System._System__rotation = -1
+
+    def test_get_screen_size_uses_shared_connection(self):
+        """_get_screen_size reads through the shared XenStore instance."""
+        with patch("safecor._system.XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            instance.read_path.return_value = "1280x1024"
+            size = System()._get_screen_size()
+            self.assertEqual(size, "1280x1024")
+            instance.read_path.assert_called_once_with(
+                "/local/domain/system/screen_size"
+            )
+            xs_cls.assert_called_once()
+
+    def test_all_methods_share_one_connection(self):
+        """All three XenStore call sites reuse the same instance."""
+        System._System__rotation = -1
+        System._System__current_domid = None
+        with patch("safecor._system.XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            instance.read_path.return_value = "5"
+            System().get_current_domid()
+            System()._get_screen_size()
+            System().get_screen_rotation()
+            # Only one XenStore instance created for all three reads.
+            xs_cls.assert_called_once()
+            self.assertIs(System._System__xs, instance)
+        System._System__rotation = -1
         System._System__current_domid = None
 
 

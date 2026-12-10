@@ -1210,9 +1210,13 @@ class ChannelMonitorBase(DirectMountManagerBase):
 
         The parent node is seeded with an empty value, as in the real tree:
         the registration probes its existence with ``read_path(parent)``
-        (M-1: a vanished parent means the class dropped the watch).
+        (M-1: a vanished parent means the class dropped the watch). The
+        parent is also seeded with a child marker so that the snapshot's
+        ``parent_present`` check (the snapshot's ``read_children(parent)``)
+        returns True while the parent node exists.
         """
         self.fake.write(1, self.PARENT, "")
+        self.fake.write(1, f"{self.PARENT}/present", "1")
         self.fake.write(1, "/local/domain/system/domids/sys-usb", domid)
         self.fake.write(1, f"{self.SFTP}/ring-ref", ring)
         self.fake.write(1, f"{self.SFTP}/event-channel", event)
@@ -1396,6 +1400,12 @@ class TestChannelMonitorIntegration(ChannelMonitorBase):
             _wait_until(lambda: m._DirectMountManager__identity_change_requested),
             "the flag-only callback did not wake the worker after the parent loss",
         )
+        # The parent loss is detected by the worker's own probe (FS-2:
+        # the per-wake read_path probe is skipped while the watch is
+        # active): the worker re-reads the channel snapshot on its wake
+        # and, seeing the node gone, disables the monitor so the next
+        # wake re-registers a fresh instance.
+        m._DirectMountManager__handle_identity_change()
         m._DirectMountManager__ensure_channel_monitor()
         self.assertFalse(self._monitor_active())
         self.assertIsNone(m._DirectMountManager__xs_monitor)
@@ -1417,6 +1427,44 @@ class TestChannelMonitorIntegration(ChannelMonitorBase):
         self.manager._DirectMountManager__ensure_channel_monitor()
         self.assertTrue(self._monitor_active())
         self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
+
+    def test_active_monitor_skips_per_wake_read(self):
+        # FS-2: once the watch is active, the per-wake read_path(parent)
+        # probe is skipped (a read-only transaction commit, debited by
+        # the Xen WRL on every wake) — the watch events drive the
+        # identity re-reads.
+        m = self.manager
+        self._seed_channel()
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        self.assertIsNotNone(m._DirectMountManager__channel_identity)
+        # A second wake: the watch is live, no XenStore read at all.
+        m._DirectMountManager__xs = MagicMock()
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(self._monitor_active())
+        self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
+        self.assertEqual(m._DirectMountManager__xs.mock_calls, [])
+
+    def test_inactive_monitor_still_probes_parent(self):
+        # FS-2: while the monitor is not (yet) active (first wake, or
+        # after a reset), the read_path(parent) probe is still performed
+        # — it detects the first appearance of the parent node.
+        m = self.manager
+        self._seed_channel()
+        m._DirectMountManager__ensure_channel_monitor()
+        self.assertTrue(_wait_until(self._monitor_active))
+        # Reset the monitor (as on a parent loss): the next wake must
+        # probe the parent again before re-registering.
+        m._DirectMountManager__stop_channel_monitor()
+        self.assertFalse(self._monitor_active())
+        m._DirectMountManager__xs = MagicMock(
+            read_path=MagicMock(return_value=""),
+            read_children=MagicMock(return_value=["sftp"]),
+        )
+        m._DirectMountManager__ensure_channel_monitor()
+        m._DirectMountManager__xs.read_path.assert_called_once_with(self.PARENT)
+        m._DirectMountManager__xs.read_children.assert_called_once_with(self.PARENT)
+        self.assertTrue(self._monitor_active())
 
 
 class TestChannelMonitorEdges(DirectMountManagerBase):
@@ -1640,7 +1688,7 @@ class TestChannelMonitorEdges(DirectMountManagerBase):
         m._DirectMountManager__xs.stop.side_effect = RuntimeError("gone")
         m._DirectMountManager__xs_monitor = MagicMock()
         m._DirectMountManager__stop_channel_monitor()  # must not raise
-        self.assertIsNone(m._DirectMountManager__xs)
+        self.assertIsNotNone(m._DirectMountManager__xs)
         self.assertIsNone(m._DirectMountManager__xs_monitor)
         self.assertFalse(m._DirectMountManager__channel_monitor_active)
 

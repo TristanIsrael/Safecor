@@ -861,12 +861,17 @@ class TestStartDirectMountChannels(unittest.TestCase):
                 "_SysUsbController__query_direct_mount_domains",
                 return_value=[("app1", MountMode.RW), ("app2", MountMode.RO)],
             ),
-            mock.patch("safecor._sys_usb_controller.XenStore") as xs,
+            mock.patch("safecor._sys_usb_controller.XenStore"),
             mock.patch("os.path.exists", return_value=True),
             mock.patch("pathlib.Path.read_text", return_value="9999\n"),
             mock.patch("time.sleep"),
         ):
-            xs.return_value.read.side_effect = ["5", "6"]
+            # Pre-seed the domid cache: the watch-driven __wait_for_domid
+            # returns the cached value immediately (no polling).
+            self.controller._SysUsbController__channels_domids = {
+                "app1": 5,
+                "app2": 6,
+            }
             self.controller._SysUsbController__start_direct_mount_channels()
         self.assertEqual(
             self.controller._SysUsbController__direct_mount_state,
@@ -1240,64 +1245,64 @@ class TestChannelSupervisor(unittest.TestCase):
 
     # --- __update_cached_domids ----------------------------------------
 
-    def test_update_cached_domids_reads_via_xenstore(self):
-        """__update_cached_domids reads the Dom0 cache via XenStore()."""
+    def test_update_cached_domids_arms_watch(self):
+        """__update_cached_domids registers a XenStore watch (no periodic reads)."""
         with mock.patch.object(suc, "XenStore") as xs:
-            xs.return_value.read.return_value = "42"
             self.controller._SysUsbController__update_cached_domids(
                 [("sys-usb", MountMode.RW)]
             )
-        xs.return_value.read.assert_called_once_with("system", "domids/sys-usb")
-        self.assertEqual(
-            self.controller._SysUsbController__channels_domids,
-            {"sys-usb": 42},
-        )
+        # A watch is registered, not a read.
+        xs.return_value.monitor.assert_called_once()
+        xs.return_value.read.assert_not_called()
 
     def test_update_cached_domids_ignores_none(self):
         """None domid → last known value kept, not deleted."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
-        with mock.patch.object(suc, "XenStore") as xs:
-            xs.return_value.read.return_value = None
+        with mock.patch.object(suc, "XenStore"):
             self.controller._SysUsbController__update_cached_domids(
                 [("sys-usb", MountMode.RW)]
             )
-        # Value unchanged.
+        # Value unchanged (watch callback would update it).
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
             {"sys-usb": 10},
         )
 
     def test_update_cached_domids_updates_on_difference(self):
-        """Different domid → updated in cache."""
+        """Different domid → updated in cache (via watch callback)."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
         with mock.patch.object(suc, "XenStore") as xs:
-            xs.return_value.read.return_value = "20"
             self.controller._SysUsbController__update_cached_domids(
                 [("sys-usb", MountMode.RW)]
             )
+            # Simulate the watch callback delivering a new domid.
+            callback = xs.return_value.monitor.call_args[0][3]
+            callback("20")
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
             {"sys-usb": 20},
         )
 
     def test_update_cached_domids_skips_unchanged(self):
-        """Same domid → no write-back."""
+        """Same domid → no write-back (watch callback would keep it)."""
         self.controller._SysUsbController__channels_domids = {"sys-usb": 10}
         with mock.patch.object(suc, "XenStore") as xs:
-            xs.return_value.read.return_value = "10"
             self.controller._SysUsbController__update_cached_domids(
                 [("sys-usb", MountMode.RW)]
             )
+            # Simulate the watch callback delivering the same domid.
+            callback = xs.return_value.monitor.call_args[0][3]
+            callback("10")
         self.assertEqual(
             self.controller._SysUsbController__channels_domids,
             {"sys-usb": 10},
         )
 
     def test_update_cached_domids_no_domains(self):
-        """No direct_mount domains → nothing updated, no query issued."""
+        """No direct_mount domains → no watch registered."""
         with mock.patch.object(suc, "XenStore") as xs:
             self.controller._SysUsbController__update_cached_domids([])
-        xs.return_value.read.assert_not_called()
+        xs.return_value.monitor.assert_not_called()
         self.assertEqual(self.controller._SysUsbController__channels_domids, {})
 
     # --- __is_channel_alive -------------------------------------------
@@ -2045,6 +2050,227 @@ class TestChannelSupervisorPairCache(unittest.TestCase):
             thread.start()
             self.assertTrue(done.wait(10))
             thread.join(5)
+
+
+class TestXenStoreConnectionReuse(unittest.TestCase):
+    """Shared XenStore connection (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7).
+
+    A single XenStore instance is created on first use and reused for the
+    lifetime of the controller.  stop() releases the connection.
+    """
+
+    def setUp(self):
+        self.mqtt_client = mock.MagicMock()
+        self.controller = SysUsbController(self.mqtt_client)
+
+    def test_get_xs_creates_once(self):
+        """First call creates the connection; subsequent calls reuse it."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.assertIsNone(self.controller._SysUsbController__xs)
+            first = self.controller._SysUsbController__get_xs()
+            self.assertIs(first, instance)
+            xs_cls.assert_called_once()
+            second = self.controller._SysUsbController__get_xs()
+            self.assertIs(second, instance)
+            xs_cls.assert_called_once()
+
+    def test_get_xs_returns_none_when_unavailable(self):
+        """XenStore import failure → __get_xs returns None."""
+        with mock.patch.object(suc, "XenStore", None):
+            self.assertIsNone(self.controller._SysUsbController__get_xs())
+
+    def test_get_xs_returns_none_on_connection_error(self):
+        """XenStore() raises → __get_xs returns None, no instance stored."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            xs_cls.side_effect = Exception("no xenstore")
+            self.assertIsNone(self.controller._SysUsbController__get_xs())
+            self.assertIsNone(self.controller._SysUsbController__xs)
+
+    def test_stop_releases_xs(self):
+        """stop() calls XenStore.stop() and clears the instance."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__get_xs()
+            self.assertIs(self.controller._SysUsbController__xs, instance)
+            with mock.patch.object(suc, "InputsDaemon", mock.MagicMock()):
+                self.controller.stop()
+            instance.stop.assert_called_once()
+            self.assertIsNone(self.controller._SysUsbController__xs)
+
+    def test_stop_idempotent(self):
+        """Calling stop() twice does not raise (xs already None)."""
+        with mock.patch.object(suc, "XenStore"):
+            self.controller._SysUsbController__get_xs()
+            with mock.patch.object(suc, "InputsDaemon", mock.MagicMock()):
+                self.controller.stop()
+                self.controller.stop()
+            self.assertIsNone(self.controller._SysUsbController__xs)
+
+    def test_read_cached_domid_uses_shared_connection(self):
+        """__read_cached_domid reads through the shared XenStore instance."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            instance.read.return_value = "42"
+            domid = self.controller._SysUsbController__read_cached_domid("app1")
+            self.assertEqual(domid, 42)
+            instance.read.assert_called_once_with("system", "domids/app1")
+            # Only one XenStore instance created.
+            xs_cls.assert_called_once()
+
+    def test_read_cached_domid_none_when_unavailable(self):
+        """XenStore unavailable → None."""
+        with mock.patch.object(suc, "XenStore", None):
+            self.assertIsNone(
+                self.controller._SysUsbController__read_cached_domid("app1")
+            )
+
+
+class TestWatchDrivenDomid(unittest.TestCase):
+    """Watch-driven domid updates (wrl-flood-source-code FS-3).
+
+    The XenStore monitor() API replaces the 1 s polling loop: the watch
+    callback updates the domid cache and sets a per-domain event so that
+    a concurrent __wait_for_domid is released immediately.
+    """
+
+    def setUp(self):
+        self.mqtt_client = mock.MagicMock()
+        self.controller = SysUsbController(self.mqtt_client)
+
+    def test_register_domid_watch_idempotent(self):
+        """Registering the same domain twice → monitor called once."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__register_domid_watch("app1")
+            self.controller._SysUsbController__register_domid_watch("app1")
+            instance.monitor.assert_called_once()
+
+    def test_register_domid_watch_registers_per_domain(self):
+        """Two different domains → two monitor calls."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__register_domid_watch("app1")
+            self.controller._SysUsbController__register_domid_watch("app2")
+            self.assertEqual(instance.monitor.call_count, 2)
+            calls = {c[0][1] for c in instance.monitor.call_args_list}
+            self.assertIn("domids/app1", calls)
+            self.assertIn("domids/app2", calls)
+
+    def test_watch_callback_updates_domid_cache(self):
+        """The monitor callback stores the domid in __channels_domids."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__register_domid_watch("app1")
+            # Retrieve the callback passed to monitor().
+            callback = instance.monitor.call_args[0][3]
+            callback("42")
+            self.assertEqual(
+                self.controller._SysUsbController__channels_domids, {"app1": 42}
+            )
+
+    def test_watch_callback_ignores_invalid_value(self):
+        """Non-integer value → cache unchanged, event still set."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__register_domid_watch("app1")
+            callback = instance.monitor.call_args[0][3]
+            callback("not-a-number")
+            self.assertNotIn("app1", self.controller._SysUsbController__channels_domids)
+
+    def test_watch_callback_none_value(self):
+        """None value (key absent) → cache unchanged, event set."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__register_domid_watch("app1")
+            callback = instance.monitor.call_args[0][3]
+            callback(None)
+            self.assertNotIn("app1", self.controller._SysUsbController__channels_domids)
+
+    def test_wait_for_domid_returns_cached(self):
+        """Domid already in cache → returned immediately, no watch."""
+        self.controller._SysUsbController__channels_domids = {"app1": 10}
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            domid = self.controller._SysUsbController__wait_for_domid("app1")
+            self.assertEqual(domid, 10)
+            xs_cls.return_value.monitor.assert_not_called()
+
+    def test_wait_for_domid_initial_read_when_node_already_present(self):
+        """REV-001: the domid node already exists in XenStore (normal boot)
+        and is never modified, so the watch never fires.
+
+        The cache is empty (the trap the other tests bypass by pre-seeding
+        it): without the initial read, __wait_for_domid would block the full
+        timeout and return None.  With the initial read, the domid is found
+        immediately.
+        """
+        # The domid cache is empty (not pre-seeded).
+        self.controller._SysUsbController__channels_domids = {}
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            # The node is already present in the fake XenStore and is never
+            # modified: the watch callback is never invoked.
+            instance.read.return_value = "7"
+            start = time.monotonic()
+            domid = self.controller._SysUsbController__wait_for_domid(
+                "app1", timeout=2.0
+            )
+            elapsed = time.monotonic() - start
+        self.assertEqual(domid, 7)
+        # The initial read found it: no full timeout, and the cache is
+        # populated for the later consumers.
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(
+            self.controller._SysUsbController__channels_domids, {"app1": 7}
+        )
+
+    def test_wait_for_domid_timeout(self):
+        """No domid (initial read empty), no watch event → None after timeout."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            # The initial read finds nothing (the node is absent).
+            xs_cls.return_value.read.return_value = None
+            domid = self.controller._SysUsbController__wait_for_domid(
+                "app1", timeout=0.1
+            )
+            self.assertIsNone(domid)
+
+    def test_wait_for_domid_watch_fires(self):
+        """Watch fires before timeout → domid returned."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            # The initial read finds nothing: the domid appears only when
+            # the watch fires.
+            instance.read.return_value = None
+            # Register the watch first to capture the callback.
+            self.controller._SysUsbController__register_domid_watch("app1")
+            callback = instance.monitor.call_args[0][3]
+
+            # Fire the callback in a thread after a short delay.
+            def fire():
+                time.sleep(0.05)
+                callback("42")
+
+            t = threading.Thread(target=fire, daemon=True)
+            t.start()
+            domid = self.controller._SysUsbController__wait_for_domid(
+                "app1", timeout=5.0
+            )
+            t.join(2)
+            self.assertEqual(domid, 42)
+            self.assertEqual(
+                self.controller._SysUsbController__channels_domids, {"app1": 42}
+            )
+
+    def test_update_cached_domids_arms_watches(self):
+        """__update_cached_domids registers watches (no more periodic reads)."""
+        with mock.patch.object(suc, "XenStore") as xs_cls:
+            instance = xs_cls.return_value
+            self.controller._SysUsbController__update_cached_domids(
+                [("app1", MountMode.RW), ("app2", MountMode.RO)]
+            )
+            self.assertEqual(instance.monitor.call_count, 2)
+            # No read() calls (the old polling behaviour is gone).
+            instance.read.assert_not_called()
 
 
 if __name__ == "__main__":

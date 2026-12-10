@@ -650,8 +650,24 @@ class DirectMountManager:
         have dropped the watch: the instance is discarded and a fresh one
         is registered on the next wake. Only active while the mount is
         alive: only a live mount has an identity to protect.
+
+        Once the watch is active, channel updates arrive from the watch
+        itself: the per-wake ``read_path(parent)`` probe is skipped (it is
+        a read-only transaction commit, debited by the Xen WRL on every
+        wake — the report ``wrl-flood-source-code`` FS-2). The probe is
+        kept only while the monitor is not (yet) active: it detects the
+        first appearance of the parent node and the parent loss that
+        forces a re-registration.
         """
         if XenStore is None or not self.__mounted:
+            return
+        if self.__channel_monitor_active:
+            # The watch is live: no XenStore probe on this wake — the
+            # watch events drive the identity re-reads. Only a pending
+            # first capture (a capture failure at registration) is
+            # retried here, as before.
+            if self.__channel_identity is None:
+                self.__capture_channel_identity()
             return
         if self.__xs is None:
             try:
@@ -667,33 +683,26 @@ class DirectMountManager:
             # retry on the next wake.
             return
         try:
-            if not self.__channel_monitor_active:
-                if not parent_present or "sftp" not in self.__xs.read_children(parent):
-                    # The channel node (or its parent) is not there yet
-                    # (sys-usb not up, or its channel being recreated):
-                    # retry on the next wake — a watch on a missing
-                    # subtree is dropped.
-                    return
-                if self.__xs_monitor is not None:
-                    # A stale monitor instance (a previous registration
-                    # failed, or the callback safety net reset the
-                    # monitor): discard it so the re-registration starts
-                    # a fresh instance and reader thread (M-1).
-                    self.__discard_channel_monitor()
-                self.__xs_monitor = XenStore()
-                self.__xs_monitor.monitor(
-                    "system",
-                    f"vchan/{own}/sftp",
-                    CHANNEL_WATCH_TOKEN,
-                    self.__on_channel_event,
-                )
-                self.__channel_monitor_active = True
-            elif not parent_present:
-                # The watched parent node is gone: the class may have
-                # dropped the watch — discard the monitor instance and
-                # re-register a fresh one on the next wake.
-                self.__discard_channel_monitor()
+            if not parent_present or "sftp" not in self.__xs.read_children(parent):
+                # The channel node (or its parent) is not there yet
+                # (sys-usb not up, or its channel being recreated):
+                # retry on the next wake — a watch on a missing
+                # subtree is dropped.
                 return
+            if self.__xs_monitor is not None:
+                # A stale monitor instance (a previous registration
+                # failed, or the callback safety net reset the
+                # monitor): discard it so the re-registration starts
+                # a fresh instance and reader thread (M-1).
+                self.__discard_channel_monitor()
+            self.__xs_monitor = XenStore()
+            self.__xs_monitor.monitor(
+                "system",
+                f"vchan/{own}/sftp",
+                CHANNEL_WATCH_TOKEN,
+                self.__on_channel_event,
+            )
+            self.__channel_monitor_active = True
         except Exception:
             # The registration failed (a transient XenStore error, or a
             # half-started monitor instance): discard the monitor
@@ -753,13 +762,22 @@ class DirectMountManager:
         the pure ``channel_identity_action`` over the identity captured
         at mount time and the fresh snapshot; only a ``"kill"`` takes
         down the sshfs session — the watchdog remounts it against the new
-        channel.
+        channel. The snapshot also detects the loss of the watched parent
+        node (FS-2: the per-wake ``read_path`` probe is skipped while the
+        watch is active): the class may have dropped the watch, so the
+        monitor is discarded and re-registered on the next wake.
         """
         self.__identity_change_requested = False
         if not self.__mounted or self.__channel_identity is None or self.__xs is None:
             return
         snapshot = self.__read_channel_snapshot()
         if snapshot is None:
+            return
+        if not snapshot.get("parent_present", False):
+            # The watched parent node is gone: the class may have
+            # dropped the watch — discard the monitor instance and
+            # re-register a fresh one on the next wake.
+            self.__discard_channel_monitor()
             return
         if channel_identity_action(self.__channel_identity, snapshot) == "kill":
             self.__kill_sshfs_session("the SFTP channel identity changed")
@@ -878,17 +896,17 @@ class DirectMountManager:
         Runs from the worker thread (the disabled-domain path) or the main
         thread (the signal handler): ``stop()`` is flag-only (no XenStore
         read on the caller thread) so it is safe while the monitor reader
-        thread may still be running (M-1).
+        thread may still be running (M-1). The worker instance is kept
+        (the next wake reuses it — M-1); only the monitor instance is
+        discarded.
         """
         self.__channel_monitor_active = False
         self.__identity_change_requested = False
-        for xs in (self.__xs, self.__xs_monitor):
-            if xs is not None:
-                try:
-                    xs.stop()
-                except Exception:
-                    pass
-        self.__xs = None
+        if self.__xs_monitor is not None:
+            try:
+                self.__xs_monitor.stop()
+            except Exception:
+                pass
         self.__xs_monitor = None
 
     ####

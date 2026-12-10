@@ -15,7 +15,7 @@ import platform
 import subprocess
 import threading
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 try:
     import psutil
@@ -68,6 +68,35 @@ class System(metaclass=SingletonMeta):
     __current_domid = None
     __mount_watchers = []
     __mount_watcher_thread = None
+    # Shared XenStore connection (lazily created, process lifetime).
+    # Replaces the per-call XenStore() construction that flooded the Xen
+    # WRL (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7).
+    # Note: a dead shared connection stalls all consumers during the FS-1
+    # rebuild backoff (bounded, self-healing) — accepted trade-off vs
+    # per-call connections (wrl-flood-source-code).
+    __xs: Optional[XenStore] = None
+    # Guards the lazy creation of the shared XenStore connection
+    # (check-then-act race: two threads must not build two connections).
+    __xs_lock = threading.Lock()
+
+    def _System__get_xs(self) -> Optional[XenStore]:
+        """Returns the shared XenStore connection, creating it on first use.
+
+        A single connection is reused for the lifetime of the process
+        (wrl-flood-source-code FS-3/FS-5/FS-6/FS-7): the previous per-call
+        ``XenStore()`` construction opened a new XenStore connection on every
+        read, flooding the Xen WRL.  Returns ``None`` when XenStore is not
+        available (import failure) or the connection cannot be established.
+        """
+        if XenStore is None:
+            return None
+        with System.__xs_lock:
+            if System.__xs is None:
+                try:
+                    System.__xs = XenStore()
+                except Exception:
+                    return None
+        return System.__xs
 
     def get_screen_width(self) -> int:
         """Returns the system main screen's resolution width
@@ -126,11 +155,12 @@ class System(metaclass=SingletonMeta):
         if self.__rotation > -1:
             return self.__rotation
 
-        if XenStore is None:
+        xs = self._System__get_xs()
+        if xs is None:
             return 0
 
         try:
-            value = XenStore().read_path("/local/domain/system/screen_rotation")
+            value = xs.read_path("/local/domain/system/screen_rotation")
             if value is not None:
                 return int(value)
         except Exception:
@@ -146,11 +176,12 @@ class System(metaclass=SingletonMeta):
         A typical value is: "1280x1024"
         """
 
-        if XenStore is None:
+        xs = self._System__get_xs()
+        if xs is None:
             return self.__DEFAULT_SCREEN_SIZE
 
         try:
-            value = XenStore().read_path("/local/domain/system/screen_size")
+            value = xs.read_path("/local/domain/system/screen_size")
             if value is not None:
                 return value
         except Exception:
@@ -1009,10 +1040,11 @@ class System(metaclass=SingletonMeta):
 
     def __read_own_domid(self) -> int:
         """Read the current domain's domid from xenstore or /proc."""
-        if XenStore is None:
+        xs = self._System__get_xs()
+        if xs is None:
             return 0
         try:
-            value = XenStore().read_path("/local/domain/0/domid")
+            value = xs.read_path("/local/domain/0/domid")
             if value is not None:
                 return int(value)
         except Exception:
