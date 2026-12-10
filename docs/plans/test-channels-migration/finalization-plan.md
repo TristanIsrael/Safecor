@@ -2,7 +2,7 @@
 
 > **Status**: Active — the #275 self-heal is implemented on `version-2` (rebuilt around the `XenStore` class, NFR-4, doas grant removed); awaiting the dedicated hardware validation (run 21 → run 20)
 >
-> **Last updated**: 2026-11-26
+> **Last updated**: 2026-12-10
 >
 > **Context**: finalization of issue #256. The migration replaces (1) the xl serial channels (`channel = [...]` in the xl configs) with vchan channels for messaging, inputs and the debug tty, and (2) the 9p USB share with a vchan+SFTP+sshfs "direct mount" of `/media/usb` in the business domains. Runs 1–21 are in this directory; the run sheets carry the findings and resolutions.
 >
@@ -60,9 +60,9 @@ The per-session **bwrap sandbox** (run-15 chroot failure → run-16 Alpine 3.24 
 
 Polling in `reboot-domain.sh` (wait for the domain down ~30 s, wait for a **new** domid ~60 s, then write the cache) — validated on the kanban; the run-19 §5 failure was the **self-restart** path (out of #262's scope), which became #275.
 
-### Phase D — the debugging tty regression (run 14) ❌ still open
+### Phase D — the debugging tty regression (run 14) ✅ closed (user decision, 2026-12-10)
 
-No change: the chain is present on both domains but the tty is KO since run 14. Re-checked at run 20 §6 (it does not block the direct-mount closure — user decision). Needs a dedicated diagnosis on hardware (which process/socket of the chain is dead).
+The tty is working again on Saphir (user observation, 2026-12-10). Closed without a dedicated diagnosis — if the regression comes back, a bug ticket will be opened.
 
 ### Phase E — Run 15: final validation + #256 closure ✅ done
 
@@ -118,7 +118,7 @@ When green: validate #275 (and #270, #274), push `version-2` (commits `ac50787` 
 - **#276** (Backlog): adopt `XenStore.monitor()` at the three domid polling sites (the discovery loop, `__wait_for_domid`, the SFTP supervisor) — event-driven instead of 1–5 s loops; its own dedicated hardware validation.
 - **#277** (Ready): resolve the 12 doc↔code coherence items flagged by `system-workflow.md` (each item gets its own issue where a code change is decided).
 - Phase F (#259, #261) remains Ready — #261 to be re-checked against the `XenStore` self-heal write-back.
-- Phase D (debug tty) — dedicated diagnosis, independent of the above.
+- Phase D (debug tty) — closed 2026-12-10 (user observation: the tty works again; a bug ticket will be opened if it regresses).
 
 ---
 
