@@ -17,6 +17,8 @@
 
 **Hardware run sheets**: the channels→vchan migration (version 2) is validated on real hardware with run sheets in `docs/plans/test-channels-migration/` (one file per run: environment, checks, findings, resolutions).
 
+**Hardware test system**: the Saphir appliance. For every hardware run, the user provides the appliance **already installed and cold-rebooted**; the tester performs no Saphir installation or system configuration before a run unless the run sheet explicitly requires it (standing convention — see [../memory/decisions.md](../memory/decisions.md)). Access procedures (without secrets) are maintained in the tester workspace `.opencode/memory/tester/CONNECTION.md`; credentials live outside the repository in `~/.config/safecor-test/saphir.env`. Secrets are never committed to this repository.
+
 ## The role of the emulator
 
 The emulator (`python/emulator/src/safecor_emulator/`) reproduces the appliance **on a plain machine, without Xen**, by three means that all keep the `safecor` library untouched:

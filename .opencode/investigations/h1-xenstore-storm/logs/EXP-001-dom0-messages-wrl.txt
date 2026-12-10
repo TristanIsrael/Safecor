@@ -1,0 +1,76 @@
+# EXP-001: Dom0 /var/log/messages — ALL "write rate limit" lines (full history in file)
+# Command: sudo -n grep -c 'write rate limit' /var/log/messages   -> 30
+#          sudo -n grep 'write rate limit' /var/log/messages | head -15 / tail -15
+# Host: saphir Dom0, ssh admin (read-only), 2026-12-08 (session day)
+#
+# NOTE: xenstored PID 3695 = daemon instance for the Dec 8 run (fresh boot, PID
+# sequence consistent with reboot; Dec 6: 3694, Dec 7: 3699).
+#
+## Full 30-line dump (verbatim)
+2026-12-06 22:42:24 warning xenstored[3694]: write rate limit: domain 3 is affected
+2026-12-06 22:42:31 warning xenstored[3694]: write rate limit: domain 4 is affected
+2026-12-06 22:44:32 warning xenstored[3694]: write rate limit: not in force recently
+2026-12-07 20:30:47 warning xenstored[3699]: write rate limit: domain 3 is affected
+2026-12-07 20:30:55 warning xenstored[3699]: write rate limit: domain 4 is affected
+2026-12-07 20:32:55 warning xenstored[3699]: write rate limit: not in force recently
+2026-12-08 12:34:09 warning xenstored[3695]: write rate limit: domain 3 is affected
+2026-12-08 12:34:18 warning xenstored[3695]: write rate limit: domain 4 is affected
+2026-12-08 13:20:47 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:21:49 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:24:43 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:26:47 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:28:56 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:29:57 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:31:59 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:34:02 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:37:28 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:44:12 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:46:14 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:46:15 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:48:15 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:48:18 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:50:49 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:51:52 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 13:53:53 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 13:59:30 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 14:01:31 warning xenstored[3695]: write rate limit: not in force recently
+2026-12-08 14:01:32 warning xenstored[3695]: write rate limit: rate limiting restarts
+2026-12-08 14:03:16 warning xenstored[3695]: write rate limit: domain 5 is affected
+2026-12-08 14:11:21 warning xenstored[3695]: write rate limit: domain 6 is affected
+# (30 lines total; head -15 + tail -15 cover all of them; lines 16-15 are disjoint)
+#
+## Interpretation (log semantics per logs/xen-4.21-wrl-evidence.txt sections E, H)
+# - "domain X is affected": FIRST debit pushing dom X below 0 credit (per-domain flag, never reset in a daemon instance).
+# - "not in force recently": >=120s passed since the last below-0 debit (all domains recovered to credit>=0).
+# - "rate limiting restarts": a new below-0 debit episode after a "not in force recently" reset.
+# - NO line is emitted for below-0 debits while wrl_log_last_warning != 0 (silent limiting).
+#
+# DEC 8 TIMELINE (reconstructed):
+# - ~12:34: fresh boot (xenstored 3695; Dom0 system.log last line 12:34:05).
+# - 12:34:09 / 12:34:18: doms 3 & 4 (av-DomUs clamav/eset) go below 0 credit within ~5s of boot
+#   (boot-time vchan/monitor/paho burst exceeds the 10-credit dburst).
+# - 12:34:18 -> ~13:18:47: CONTINUOUS SILENT LIMITING: below-0 debits kept happening at intervals
+#   < 120s for ~44 min (periodic line suppressed). This is the sustained write storm phase.
+# - ~13:20: USB replug (tester, run 25). 13:20:47 first "not in force recently"
+#   (last silent debit ~13:18:47; the replug disconnect plausibly paused the offending writes).
+# - 13:21:49 -> 14:01:32: VISIBLE OSCILLATION: ~2 min below-0 burst ("rate limiting restarts")
+#   then >=120s recovery ("not in force recently"), repeating ~10 episodes. The tester's
+#   "40-min storm 13:20-14:11" corresponds to this + the tail of the silent phase.
+# - ~14:01-14:03: old doms 3 & 4 destroyed (restarted); new domids 5 (clamav) and 6 (eset).
+# - 14:03:16: NEW dom 5 affected by its boot burst (one-off).
+# - 14:11:21: NEW dom 6 affected by its boot burst (one-off).
+# - NO WRL lines after 14:11:21 (stable 11+ min as of 14:22:07 per run-25.md).
+#
+## KEY CONSEQUENCES
+# 1. The 14:11:21 line in run-25.md is NOT a "clear" — it is dom 6's first "is affected" line
+#    (the storm had already ended when old doms 3/4 were destroyed ~14:01-14:03).
+# 2. The storm RECURRED on 2026-12-06 22:42 and 2026-12-07 20:30 with the SAME pattern
+#    (doms 3 & 4 affected seconds apart, then recovery) — pre-existing, reproducible behavior,
+#    not a one-off. (Dec 6/7 were also runs on the same appliance; domids 3&4 = av-DomUs then too.)
+# 3. The NEW av-DomUs (5, 6) each produced exactly ONE below-0 episode (their boot burst) and
+#    then never re-triggered. => the sustained storm is NOT a deterministic property of the
+#    current av-DomU code path alone; it required the specific state of old doms 3/4
+#    (booted ~12:34, running since, hit by the USB replug at ~13:20).
+# 4. "domain 5 is affected" at 14:03:16 and "domain 6" at 14:11:21 prove the av-DomU boot path
+#    transiently exceeds the WRL budget (burst > 10 credits) on every boot — a minor recurring
+#    condition, but it self-recovers (no second episode for 5/6).

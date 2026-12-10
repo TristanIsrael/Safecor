@@ -1,0 +1,54 @@
+# EXP-002: Code review — XenStore write paths in this repo + AV product presence (READ-ONLY)
+
+## Question
+Which code running in dom5 (saphir-av-clamav) or dom6 (saphir-av-eset) could
+periodically mutate XenStore nodes and trip the WRL every ~31–250 s?
+
+## Observed facts (repo, read-only review)
+1. The ONLY XenStore write call site in the safecor lib is
+   `python/lib/src/safecor/_xenstore.py:205` — `XStore.write()`
+   (transaction_start / write / transaction_end).
+2. Callers of `XStore.write()` in this repo: TEST code only
+   (e.g. `tests/.../test_xenstore.py:184`). No production call site.
+3. `DirectMountManager` (`_direct_mount_manager.py`, ~lines 656–891) uses
+   XenStore READ + WATCH only: 1 s worker loop, watch callbacks set flags;
+   the #280 remount path performs reads, never XS writes.
+4. Other XStore usages are reads: `_sys_usb_controller.py:1282`,
+   `_system.py:133/153/1015`.
+5. The lib's connection is `xen.lowlevel.xs` (UNIX socket on Dom0 / vchan on
+   DomU per architecture); monitor/rebuild logic at `_xenstore.py` 253–684
+   (death tracking, in-place rebuild, watch resync) — no writes in recovery.
+6. NO AV product code exists in this repo: `find python -maxdepth 3 -iname
+   '*clam*' -o -iname '*eset*' -o -iname '*av*'` → no product dirs.
+   dom5/dom6 images are product builds outside this repository.
+7. MQTT rides the vchan `msg` channel (a vchan ring), NOT XenStore nodes —
+   ordinary MQTT traffic cannot be the debited writer.
+
+## WRL semantics reminder (from h1 evidence — NOT re-derived)
+- 200 writes/s total; per-domain refill 200/wrl_ndomains (~50/s, 4 live doms);
+  per-domain burst 10; cost 1.0 per non-read node mutation.
+- Reads and WATCH registrations are NOT debited.
+- Kernel xenbus writes ARE debited like userspace writes.
+- credit < 0 ⇒ the domain's ENTIRE XenStore ring is ignored (userspace RPCs +
+  kernel xenbus) until refill. Dom0 / UNIX-socket clients are exempt.
+
+## Hypothesis status updates
+- H-A "safecor lib (channel monitor / DMM / rebuild loop) is the periodic
+  writer": REJECTED for this repo — no production XS write call site exists.
+  (If a lib-based writer exists, it must live in product code shipped in the
+  AV DomU images, i.e. it folds into H-B.)
+- H-B "AV product code in dom5/dom6 (outside this repo) periodically writes
+  XS nodes (scan state / status / config)": now the LEADING hypothesis,
+  untestable from this repo alone → needs guest evidence (step 3) or the
+  Dom0 watch logger (step 5).
+- H-C "kernel xenbus writes (USB/xenbus retry storm correlated with the
+  21:37:50 replug)": remains plausible; the watch logger captures kernel
+  xenbus mutations too (watch on /), so it will distinguish H-B vs H-C by
+  writer domid + mutated path.
+- Writer domain: already constrained to dom5/dom6 (h1 + EXP-001: only they
+  ever got "is affected" / NIF/RS lines; dom2/dom7 never; dom3/dom4 dead).
+
+## Next
+Guest log evidence on dom5 then dom6 (step 3); if unattributed, Dom0
+read-only watch logger (step 5) — strongest signal: events carry writer
+domid + mutated path, and watch registration is not debited.

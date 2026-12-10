@@ -28,6 +28,7 @@ Safecor is a software architecture for building security products (kiosk/embedde
 | `certs` | Public key of the Alpine repository |
 | `misc` | Fonts, logos, scripts |
 | `docs` | The project documentation for AI coding agents (see below) |
+| `.opencode/` | OpenCode project configuration: custom agents (`agents/`), investigation reports (`investigations/`), and the investigator's local memory (`memory/`) |
 
 ### Tech stack
 
@@ -50,6 +51,7 @@ The project documentation lies in `docs/`, organized as short, specialized docum
 | `docs/project-status.md` | The current status of the project |
 | `docs/diagrams/` | The mermaid sources (`*.mmd`) and the render theme |
 | `docs/plans/` | Working plans (not reference documentation) |
+| `docs/memory/` | Persistent project memory, maintained by the Memory Manager agent (entry point: `docs/memory/index.md`) |
 
 The following documents **must** be read during design, planning and coding:
 - `docs/specifications/features.md` — the list of features and NFR

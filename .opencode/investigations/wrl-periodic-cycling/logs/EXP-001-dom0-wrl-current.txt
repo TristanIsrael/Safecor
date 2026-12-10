@@ -1,0 +1,53 @@
+# EXP-001: Dom0 current WRL state (read-only)
+# Host: saphir Dom0 192.168.1.131, ssh admin (sshpass), 2026-12-09 ~07:33 UTC
+# Commands:
+#   sudo -n grep -c 'write rate limit' /var/log/messages
+#   sudo -n grep 'write rate limit' /var/log/messages | tail -8
+#   sudo -n grep 'write rate limit' /var/log/messages | sed -n '/2026-12-08 21:39/,/2026-12-08 22:40/p' (and continuation to 07:26)
+#
+## Result
+- Dom0 wall clock at capture: Wed Dec  9 07:33:29 UTC 2026.
+- WRL count: **220** (was 44 in tester run-25 §16.12.1; was 30 in h1 baseline).
+- Oscillation IS STILL RUNNING: last line 2026-12-09 07:26:32 "rate limiting restarts"
+  (~7 min before capture). It has run continuously since 2026-12-08 21:39:28.
+- First line after the 7h28m silence: 2026-12-08 21:39:28 "not in force recently".
+- Pattern: strict alternation "not in force recently" (NIF) / "rate limiting restarts" (RS),
+  ~190 lines over ~10 h => roughly one NIF+RS pair every 3-4 min on average.
+
+## Observed cadence (all line-to-line intervals, NIF and RS interleaved)
+- Intervals range ~31 s to ~250 s (matches mission brief).
+- RS-to-RS (episode start to episode start) is highly variable: ~213 s to ~580 s.
+  => the visible cycle is NOT a clean fixed period; episodes merge/interleave.
+
+## Interpretation (per h1 logs/xen-4.21-wrl-evidence.txt §E)
+- NIF = wrl_log_periodic: global wrl_log_last_warning != 0 and >120 s since last below-0
+  debit => ALL domains at credit>=0 for 120 s. Resets global wrl_log_last_warning=0.
+- RS = a below-0 debit while wrl_delay_logged[dom] already set and global
+  wrl_log_last_warning==0 => a NEW below-0 episode began after the previous NIF.
+- CRITICAL: wrl_log_last_warning is a GLOBAL variable (not per-domain). So NIF/RS lines are
+  the MERGED view of ALL unprivileged domains' below-0 episodes. If BOTH dom5 and dom6
+  periodically dip below 0, their episodes interleave in a single global line stream and
+  cannot be separated by domid from /var/log/messages alone.
+- Both dom5 (14:03:16) and dom6 (14:11:21) already have their one-time "is affected" line
+  (boot burst). So either or both can be the silent periodic writer now.
+- Each RS marks a below-0 episode: while credit<0 the domain's ENTIRE XenStore ring is
+  ignored (userspace RPCs + kernel xenbus stall). RS->NIF interval = episode duration + 120 s.
+  Observed RS->NIF intervals: 122 s .. 250 s+ => below-0 episode durations ~2 s .. ~130 s
+  (short stalls, self-recovering; consistent with "not a storm").
+
+## Implication for writer attribution
+- The writer is periodic (~every few minutes), ongoing 10 h, triggered ~2 min after USB
+  replug (21:37:50) but PERSISTING long after (still firing 10 h later) => it is a
+  self-sustaining periodic loop/timer, not a one-shot reaction to the replug.
+- dom2 (gui) and dom7 (sys-usb) have NEVER emitted "is affected" => writer is dom5 or dom6
+  (possibly both).
+- Attribution requires: code review (step 2) + guest logs (step 3) + optionally the
+  single-DomU AV-svc stop experiment (step 4) or a read-only XStore watch logger (step 5).
+
+## Full onset + recent dump
+See transcript in this session; the complete 21:39:28 -> 07:26:32 line stream was captured
+(190 lines) and reviewed. Representative pairs:
+  2026-12-08 21:39:28 NIF / 21:42:31 RS / 21:45:27 NIF / 21:49:32 RS / 21:53:05 NIF /
+  21:53:36 RS / 21:55:38 NIF / 21:57:09 RS / 22:01:19 NIF / 22:04:17 RS / ... /
+  2026-12-09 07:08:45 RS / 07:11:14 NIF / 07:19:25 RS / 07:21:56 NIF / 07:21:58 RS /
+  07:23:58 NIF / 07:26:32 RS (last).

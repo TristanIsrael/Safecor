@@ -1,0 +1,229 @@
+# Xen 4.21 (stable-4.21) xenstored Write-Rate-Limit (WRL) — verbatim source evidence
+# Source: https://gitlab.com/xen-project/xen/-/raw/stable-4.21/tools/xenstored/{domain.c,transaction.c}
+# Appliance runs xen-4.21.3-r1. All line numbers refer to these files.
+# Fetched via webfetch/fetch (no shell curl). HTTP 200 for all files.
+
+## A. WRL constants and config (domain.c)
+177: #define WRL_CREDIT_MAX (1000*1000*1000)
+178: #define WRL_FACTOR     1000 /* for fixed-point arithmetic */
+179: #define WRL_RATE        200
+180: #define WRL_DBURST       10
+181: #define WRL_GBURST     1000
+182: #define WRL_NEWDOMS       5
+183: #define WRL_LOGEVERY    120 /* seconds */
+184:
+185: static wrl_creditt wrl_config_writecost      = WRL_FACTOR;             // 1.0 write/op
+186: static wrl_creditt wrl_config_rate           = WRL_RATE   * WRL_FACTOR; // 200 writes/s (TOTAL, shared)
+187: static wrl_creditt wrl_config_dburst         = WRL_DBURST * WRL_FACTOR; // per-domain burst 10
+188: static wrl_creditt wrl_config_gburst         = WRL_GBURST * WRL_FACTOR; // global reserve 1000
+189: static wrl_creditt wrl_config_newdoms_dburst =
+190: 	                         WRL_DBURST * WRL_NEWDOMS * WRL_FACTOR;
+194: static long wrl_ndomains;
+195: static wrl_creditt wrl_reserve; /* [-wrl_config_newdoms_dburst, +_gburst ] */
+196: static time_t wrl_log_last_warning; /* 0: no previous warning */
+
+## B. struct domain WRL fields (domain.c)
+154: 	/* write rate limit */
+155: 	wrl_creditt wrl_credit; /* [ -wrl_config_writecost, +_dburst ] */
+156: 	uint64_t wrl_timestamp;
+157: 	bool wrl_delay_logged;
+
+## C. Credit replenishment — RATE IS SHARED ACROSS wrl_ndomains (domain.c wrl_credit_update)
+249: static void wrl_credit_update(struct domain *domain, uint64_t now)
+258: 	long msec;
+259: 	int64_t denom, num;
+260: 	wrl_creditt surplus;
+262: 	/* Prevent overflow by limiting to 32 bits. */
+263: 	msec = MIN(now - domain->wrl_timestamp, 1000 * 1000 * 1000);
+265: 	/* 32x32 -> 64 cannot overflow */
+266: 	denom = (int64_t)msec * wrl_config_rate;
+267: 	num  =  (int64_t)wrl_ndomains * 1000;
+271: 	/* at last! */
+272: 	domain->wrl_credit = MIN( (int64_t)domain->wrl_credit + denom / num,
+273: 				  WRL_CREDIT_MAX );
+276: 	/* maybe take from the reserve to make us nonnegative */
+277: 	wrl_xfer_credit(&wrl_reserve,        0,
+278: 			&domain->wrl_credit, 0);
+280: 	/* return any surplus (over DBURST) to the reserve */
+281: 	surplus = 0;
+282: 	wrl_xfer_credit(&domain->wrl_credit, wrl_config_dburst,
+283: 			&surplus,            WRL_CREDIT_MAX);
+284: 	wrl_xfer_credit(&surplus,     0,
+285: 			&wrl_reserve, wrl_config_gburst);
+288: 	domain->wrl_timestamp = now;
+=> credit += msec * rate / ndomains  (i.e. per-domain replenish = 200/ndomains writes/s)
+=> a domain can also draw the global reserve (wrl_reserve) up to gburst (1000) before stalling.
+
+## D. Timeout / stall when credit < 0 (domain.c wrl_check_timeout)
+295: void wrl_check_timeout(struct domain *domain, uint64_t now, int *ptimeout)
+300: 	wrl_credit_update(domain, now);
+302: 	if (domain->wrl_credit >= 0)
+303: 		/* not blocked */
+304: 		return;
+306: 	if (!*ptimeout)
+307: 		/* already decided on immediate wakeup,
+308: 		   so no need to calculate our timeout */
+309: 		return;
+311: 	/* calculate  wakeup = now + -credit / (RATE / ndoms); */
+315: 	num   = (uint64_t)(-domain->wrl_credit * 1000) * wrl_ndomains;
+316: 	denom = wrl_config_rate;
+318: 	wakeup = MIN( num / denom /* uint64_t */, INT_MAX );
+319: 	if (*ptimeout==-1 || wakeup < *ptimeout)
+320: 		*ptimeout = wakeup;
+=> When credit<0, the poll timeout for this domain is extended (it is NOT woken until credit recovers).
+
+## E. The exact syslog strings + per-domain flag (domain.c)
+327: #define WRL_LOG(now, ...) \
+328: 	(syslog(LOG_WARNING, "write rate limit: " __VA_ARGS__))
+330: void wrl_apply_debit_actual(struct domain *domain)
+334: 	if (!domain || !domain_is_unprivileged(domain->conn))
+335: 		/* sockets and privileged domain escape the write rate limit */
+336: 		return;
+338: 	now = get_now_msec();
+339: 	wrl_credit_update(domain, now);
+341: 	domain->wrl_credit -= wrl_config_writecost;
+345: 	if (domain->wrl_credit < 0) {
+346: 		if (!domain->wrl_delay_logged) {
+347: 			domain->wrl_delay_logged = true;
+348: 			WRL_LOG(now, "domain %ld is affected\n", (long)domain->domid);
+349: 		} else if (!wrl_log_last_warning) {
+350: 			WRL_LOG(now, "rate limiting restarts\n");
+351: 		}
+352: 		wrl_log_last_warning = now / 1000;
+353: 	}
+=> Log strings:
+   "write rate limit: domain <domid> is affected"   (first time a domain goes negative; wrl_delay_logged per-domain, never reset)
+   "write rate limit: rate limiting restarts"       (domain still negative, wrl_log_last_warning was 0)
+   "write rate limit: not in force recently"        (periodic, see below)
+357: void wrl_log_periodic(uint64_t now)
+359: 	if (wrl_log_last_warning &&
+360: 	    (now / 1000 - wrl_log_last_warning) > WRL_LOGEVERY) {
+361: 		WRL_LOG(now, "not in force recently\n");
+362: 		wrl_log_last_warning = 0;
+363: 	}
+=> A continuously-limited domain logs "is affected" ONCE, then every WRL_LOGEVERY(120)s a
+   "not in force recently" -> next debit -> "rate limiting restarts" cycle. This reconciles the
+   40-min continuous storm with the 120s log cadence.
+
+## F. Which operations are debited
+### F1. Direct (non-transaction) node mutation (domain.c)
+366: void wrl_apply_debit_direct(struct connection *conn)
+372: 	if (conn->transaction)
+373: 		/* these are accounted for when the transaction ends */
+374: 		return;
+376: 	if (!wrl_ntransactions)
+377: 		/* we don't conflict with anyone */
+378: 		return;
+380: 	wrl_apply_debit_actual(conn->domain);
+### F2. Call site — only NON-READ node accesses (transaction.c access_node)
+234: 	if (type != NODE_ACCESS_READ) {
+235: 		node->hdr.generation = ++generation;
+236: 		if (conn && !conn->transaction)
+237: 			wrl_apply_debit_direct(conn);
+238: 	}
+=> READs are NOT debited. Only write/delete node mutations are debited.
+### F3. Transaction commit (domain.c + transaction.c)
+383: void wrl_apply_debit_trans_commit(struct connection *conn)
+385: 	if (wrl_ntransactions <= 1)
+386: 		/* our own transaction appears in the counter */
+387: 		return;
+389: 	wrl_apply_debit_actual(conn->domain);
+(transaction.c) 545: 		ret = finalize_transaction(conn, trans, &is_corrupt);
+(transaction.c) 549: 		wrl_apply_debit_trans_commit(conn);
+=> A transaction with nodes is debited once on commit (if another txn is active).
+
+## H. THE ENFORCEMENT POINT — domain_can_read (domain.c)
+485: static bool domain_can_read(struct connection *conn)
+486: {
+487: 	struct domain *domain = conn->domain;
+488: 	struct xenstore_domain_interface *intf = domain->interface;
+490: 	if (domain_is_unprivileged(conn)) {
+491: 		if (domain->wrl_credit < 0)
+492: 			return false;
+493: 		if (domain->acc[ACC_OUTST].val >= hard_quotas[ACC_OUTST].val)
+494: 			return false;
+495: 		if (domain->acc[ACC_MEM].val >= hard_quotas[ACC_MEM].val &&
+496: 		    hard_quotas[ACC_MEM].val)
+497: 			return false;
+498: 	}
+500: 	return (intf->req_cons != intf->req_prod);
+501: }
+503: static const struct interface_funcs domain_funcs = {
+504: 	.write = writechn,
+505: 	.read = readchn,
+506: 	.can_write = domain_can_write,
+507: 	.can_read = domain_can_read,
+508: };
+=> WHILE wrl_credit < 0, xenstored does NOT read ANY request from the domain's
+   grant-table ring (userspace xenstore clients AND kernel xenbus share this ring).
+   The domain's XenStore RPCs sit unprocessed in the ring; guest clients block
+   waiting for responses. Credit refills at 200/wrl_ndomains per second.
+
+## I. Main loop wiring (core.c initialize_fds, L492-534)
+501: 	/* In case of delayed requests pause for max 1 second. */
+502: 	*ptimeout = delayed_requests ? 1000 : -1;
+511: 	wrl_log_periodic(msecs);
+513: 	list_for_each_entry(conn, &connections, list) {
+514: 		if (conn->domain) {
+515: 			wrl_check_timeout(conn->domain, msecs, ptimeout);
+516: 			check_event_timeout(conn, msecs, ptimeout);
+517: 			if (conn_can_read(conn) ||
+518: 			    (conn_can_write(conn) &&
+519: 			     !list_empty(&conn->out_list)))
+520: 				*ptimeout = 0;
+=> ptimeout (poll sleep) = min of: WRL recovery wakeup per domain (H), pending
+   watch-event deadlines (J), 0 if any conn is readable/writable.
+   A WRL-stalled domain therefore sleeps the daemon until credit recovers, and is
+   skipped for reads (domain_can_read=false) on every wakeup until then.
+
+## J. Watch-event timeout (core.c check_event_timeout, L244-286)
+250: 	if (!conn->timeout_msec)
+251: 		return;
+261: 			if (out->timeout_msec && out->inhdr && !out->used) {
+272: 					out->timeout_msec = 0;
+273: 					trace("watch event path %s for domain %u timed out\n", ...);
+275: 					free_buffered_data(out, conn);
+278: 			if (!delta) { conn->timeout_msec = 0; return; }
+284: 	if (*ptimeout == -1 || *ptimeout > delta)
+285: 		*ptimeout = delta;
+=> Buffered watch notifications that could not be written to the guest ring are
+   DROPPED after their timeout (per-buffer timeout_msec; set when the watch
+   event is queued, XS_FLAG_NOTID path). This is why watch events can silently
+   be lost to a stalled/slow guest.
+
+## K. conn_can_read (core.c L435-451)
+437: 	if (conn->is_ignored)
+438: 		return false;
+440: 	if (!conn->funcs->can_read(conn))   // -> domain_can_read (H)
+441: 		return false;
+447: 	if (conn->is_stalled)
+448: 		return !lu_is_pending();
+450: 	return true;
+=> No WRL check here directly; the WRL gate is inside funcs->can_read (H).
+
+## L. New-domain credit initialization (domain.c)
+227: static void wrl_domain_new(struct domain *domain)
+229: 	domain->wrl_credit = 0;
+230: 	domain->wrl_timestamp = get_now_msec();
+231: 	wrl_ndomains++;
+233: 	wrl_xfer_credit(&wrl_reserve, -wrl_config_newdoms_dburst,
+234: 			&domain->wrl_credit, wrl_config_dburst);
+237: static void wrl_domain_destroy(struct domain *domain)
+239: 	wrl_ndomains--;
+245: 	wrl_xfer_credit(&domain->wrl_credit, 0,
+246: 			&wrl_reserve, wrl_config_dburst);
+Called from new_domain() (L846-858: wrl_domain_new at L858) — i.e. on every new
+domain connection (every guest boot / ring (re)attach). wrl_ndomains is the
+DIVISOR of the refill rate, so the number of domains that have EVER connected
+since daemon start (destroyed domains are removed, L239) sets per-domain rate.
+
+## G. Summary of confirmed WRL semantics (Xen 4.21.3)
+- Rate: 200 writes/s TOTAL across all unprivileged domains, replenished per-domain at 200/wrl_ndomains.
+- Per-domain burst: 10 (dburst). Global shared reserve: 1000 (gburst). New domains steal up to dburst*newdoms.
+- Write cost: 1.0/op (writecost=WRL_FACTOR).
+- Debited ONLY on non-read node mutation (direct write, or transaction commit). Reads and WATCH registrations are NOT debited.
+- Privileged domain (Dom0) and UNIX-socket clients ESCAPE the limit (domain_is_unprivileged check).
+- When a domain's credit < 0: domain_can_read()=false (domain.c L491-492) => xenstored does not
+  read ANY request from that domain's ring until credit recovers (poll timeout = credit recovery
+  time, wrl_check_timeout). All the domain's XenStore RPCs (userspace xenstore clients AND kernel
+  xenbus, which share the per-domain grant-table ring) stall. Warning log at 120s cadence.

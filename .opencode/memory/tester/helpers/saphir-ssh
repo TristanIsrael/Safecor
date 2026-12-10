@@ -1,0 +1,44 @@
+#!/bin/sh
+# saphir-ssh — run one command on the Saphir Dom0 over SSH.
+#
+# Purpose: single-step remote command execution on Saphir Dom0 (ssh admin@saphir).
+# Usage:   saphir-ssh '<remote command>'
+#          (pass the whole remote command as ONE argument)
+#
+# Dependencies: /opt/homebrew/bin/sshpass, ~/.config/safecor-test/saphir.env
+#               (mode 600; defines SAPHIR_USER, SAPHIR_HOST, SAPHIR_PASS).
+# Privileges: none beyond the admin account (sudo is passwordless for admin).
+# Output:    the remote command's stdout/stderr, as-is.
+# Side effects: whatever the remote command does; no local side effects.
+# Failure:   exit 2 = usage error; exit 3 = env file missing/incomplete;
+#            non-zero otherwise = remote command / SSH failure.
+#
+# Safety: sources the env file in-process and exports SSHPASS only for the
+# sshpass child; the password is never printed or written anywhere.
+
+set -eu
+
+if [ $# -ne 1 ] || [ -z "${1:-}" ]; then
+  echo "usage: saphir-ssh '<remote command>'" >&2
+  exit 2
+fi
+
+ENV_FILE="$HOME/.config/safecor-test/saphir.env"
+if [ ! -r "$ENV_FILE" ]; then
+  echo "saphir-ssh: cannot read $ENV_FILE" >&2
+  exit 3
+fi
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+
+if [ -z "${SAPHIR_HOST:-}" ] || [ -z "${SAPHIR_USER:-}" ] || [ -z "${SAPHIR_PASS:-}" ]; then
+  echo "saphir-ssh: SAPHIR_USER/SAPHIR_HOST/SAPHIR_PASS not all set in $ENV_FILE" >&2
+  exit 3
+fi
+
+SSHPASS="$SAPHIR_PASS"
+export SSHPASS
+exec /opt/homebrew/bin/sshpass -e ssh \
+  -o ConnectTimeout=10 \
+  -o ServerAliveInterval=5 \
+  "$SAPHIR_USER@$SAPHIR_HOST" "$1"

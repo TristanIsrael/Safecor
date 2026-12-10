@@ -1,0 +1,26 @@
+# EXP-001b: WRL refresh (read-only) — 2026-12-09 09:20:42 UTC
+
+## Command
+    sudo -n grep -ac 'write rate limit' /var/log/messages
+    sudo -n grep -a 'write rate limit' /var/log/messages | tail -n 6
+    sudo -n ls -la /var/run/xenstored/
+
+## Result
+- WRL count: **226** (was 220 at 07:33:29 in EXP-001).
+- Last lines:
+    2026-12-09 07:50:02 warning xenstored[3695]: write rate limit: not in force recently
+    2026-12-09 07:52:35 warning xenstored[3695]: write rate limit: rate limiting restarts
+    2026-12-09 07:59:10 warning xenstored[3695]: write rate limit: not in force recently
+    2026-12-09 08:02:44 warning xenstored[3695]: write rate limit: rate limiting restarts
+    2026-12-09 09:09:40 warning xenstored[3695]: write rate limit: not in force recently
+    2026-12-09 09:10:11 warning xenstored[3695]: write rate limit: rate limiting restarts
+- **NEW OBSERVATION**: the oscillation is NOT strictly periodic — there is a
+  ~67 min silence gap between 08:02:44 and 09:09:40 (writer idle episodes),
+  then it resumed. Episodes: several NIF/RS pairs 07:50–08:02, then 09:09–09:10.
+- XenStore socket confirmed: /var/run/xenstored/socket (root:xenstore, srw-rw----)
+  → watch logger must run as root (sudo).
+
+## Implication
+Watch logger (step 5) must run long enough to span at least one active
+episode; start immediately (an episode was seen 09:09–09:10, i.e. ~10 min
+before this capture).

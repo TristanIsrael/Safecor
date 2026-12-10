@@ -1,0 +1,134 @@
+EXP-002 - saphir-av-eset (dom6) guest console, XenStore-watch window evidence
+============================================================================
+Collected: 2026-12-08 ~16:12-16:25 UTC (Dom0). Guest clock = Dom0 - 16 min.
+Method: READ-ONLY. One console session per probe; pre pkill -f 'xl consol[e]';
+  ssh -tt scripted stdin; sleep 35 for slow login; short one-liners.
+  Target: sudo -n timeout 120 xl console saphir-av-eset (run on Dom0).
+
+REQUESTED WINDOW vs. WHAT IS ACTUALLY ON DISK
+----------------------------------------------------------------
+Requested: /var/log/safecor/system.log window ~13:00-14:00 (DomU time),
+count + sample lines matching EEXIST|resynchronizing|Reattaching|dead|rebuild|monitor.
+
+DECISIVE NEGATIVE for the requested path:
+  /var/log/safecor/ does NOT exist on the av DomUs.
+    ls: /var/log/safecor/: No such file or directory   (verified on dom6 AND dom5)
+  The safecor *event/bridge* logs (messages.log, system.log, vchan-tunnels.log)
+  live ONLY on Dom0. On the av DomU, the safecor-lib log lines are emitted into
+  the system syslog (/var/log/messages via syslog-ng), which PERSISTS (the disks
+  persisted across the forced restart at 14:02/14:11).
+
+  The ORIGINAL hung-session window (DomU 13:04-13:55) is NOT present in the
+  guest log: /var/log/messages.0 on eset starts at 15:21:53 (rotation happened
+  mid-loop, after the hang). HOWEVER, the same XenStore-watch failure RE-OCCURRED
+  and is STILL ACTIVE, so a live, complete capture of the same fault path is
+  available - arguably better evidence than the hung window (current + reproducible
+  + shows the full error progression).
+
+DECODED SCRIPTS EXECUTED (guest, via console)
+----------------------------------------------------------------
+All commands run as root on saphir-av-eset via xl console. Full one-liner forms
+(transcribed from the console transcripts; the console wraps at ~40 cols):
+
+Probe A (inventory - the requested /var/log/safecor/ check):
+  echo ===INV===; ls -la /var/log/safecor/ 2>&1
+  echo ===WC===; wc -l /var/log/safecor/*.log 2>&1
+  echo ===LAST===; tail -1 /var/log/safecor/system.log 2>&1
+  echo ===WIN_COUNT===; grep -cE '2026-12-08 13:[0-5][0-9]:' /var/log/safecor/system.log 2>&1
+  echo ===WIN_MATCH===; grep -nE '2026-12-08 13:[0-5][0-9]:.*(EEXIST|resynchronizing|Reattaching|dead|rebuild|monitor)' /var/log/safecor/system.log 2>&1 | head -15
+  echo ===WIN_MATCH_TOTAL===; grep -cE '2026-12-08 13:[0-5][0-9]:.*(EEXIST|resynchronizing|Reattaching|dead|rebuild|monitor)' /var/log/safecor/system.log 2>&1
+
+  RESULT: ALL 'No such file or directory'. /var/log/safecor/ does not exist.
+
+Probe B (inventory of /var/log/ - where the guest actually logs):
+  echo ===LSVARLOG===; ls -la /var/log/ 2>&1
+  echo ===SYSLOGWC===; wc -l /var/log/messages /var/log/messages.log 2>&1
+  echo ===LASTMESG===; tail -1 /var/log/messages 2>&1; tail -1 /var/log/messages.log 2>&1
+
+  RESULT (dom6, at ~16:12):
+    /var/log/ contents:
+      apk.log          8893 B  Dec 8 14:11
+      dmesg           19776 B  Dec 8 14:11
+      messages        55392 B  Dec 8 16:07   (current, post-restart)
+      messages.0     204867 B  Dec 8 15:57   (ROTATED - the key file)
+      wtmp                0 B  Dec 8 14:11
+      xen/               -    Dec 8 14:11
+    messages: 305 lines. messages.log: does not exist.
+
+Probe C (messages.0 - the rotated log, first scan):
+  echo ===M0_HEAD===; head -2 /var/log/messages.0 2>&1
+  echo ===M0_TAIL===; tail -2 /var/log/messages.0 2>&1
+  echo ===M0_XENSTORED===; grep -cE 'xenstored|rate limit' /var/log/messages.0 2>&1
+  echo ===M0_HVC===; grep -cE 'hvc|console|ring' /var/log/messages.0 2>&1
+  echo ===M0_SAFECOR===; grep -ciE 'safecor' /var/log/messages.0 2>&1
+  echo ===M0_HUNG===; grep -cE 'hung|blocked|D-state|stuck|soft lockup|I/O error|remount' /var/log/messages.0 2>&1
+
+  RESULT:
+    M0_HEAD:
+      Dec  8 15:21:53 saphir-av-eset daemon.debug Safecor/XenStore[2758]: Reattaching the watch failed: Error(9, 'Bad file descriptor') (already reported for token 'direct-mount-sftp-channel')
+      Dec  8 15:21:53 saphir-av-eset daemon.debug Safecor/XenStore[2758]: Resynchronizing the watch failed: Error(9, 'Bad file descriptor') (already reported for token 'direct-mount-sftp-channel')
+    M0_TAIL: Dec  8 15:57:37 saphir-av-eset ... (truncated in console)
+    M0_XENSTORED: 0 (no 'xenstored' or 'rate limit' - that is a Dom0 xenstored concept,
+                   not a guest concept; the guest logs the safecor-lib XenStore client)
+    M0_HVC: (low - no kernel console/ring errors)
+    M0_SAFECOR: 841 lines matching 'safecor' (case-insensitive)
+    M0_HUNG: 0 (NO kernel hung/blocked/D-state/soft lockup/I-O error/remount lines
+               - this is a pure userspace loop, not a kernel hang)
+
+Probe D (messages.0 - loop counts + tokens + samples):
+  echo ===M0_WC===; wc -l /var/log/messages.0 2>&1
+  echo ===M0_MONERR===; grep -cE 'Monitoring error' /var/log/messages.0 2>&1
+  echo ===M0_REATTACH===; grep -cE 'Reattaching the watch failed' /var/log/messages.0 2>&1
+  echo ===M0_RESYNC===; grep -cE 'Resynchronizing the watch failed' /var/log/messages.0 2>&1
+  echo ===M0_TOK===; grep -oE 'token .[a-z-]+.' /var/log/messages.0 2>&1 | sort | uniq -c
+  echo ===M0_SAMPLE===; grep -nE 'Monitoring error|Reattaching the watch failed|Resynchronizing' /var/log/messages.0 2>&1 | head -5
+  echo ===M0_TAIL3===; tail -3 /var/log/messages.0 2>&1
+
+  RESULT:
+    M0_WC: 1121 lines
+    M0_MONERR (Monitoring error): 210
+    M0_REATTACH (Reattaching the watch failed): 421
+    M0_RESYNC (Resynchronizing the watch failed): 210
+    M0_TOK (all tokens): 841 token 'direct-mount-sftp-channel'  (ALL on the same token)
+    M0_SAMPLE (first 5 lines):
+      1:Dec  8 15:21:53 ... Reattaching the watch failed: Error(9, 'Bad file descriptor') (already reported for token 'direct-mount-sftp-channel')
+      (pattern continues: Reattaching / Resynchronizing / Monitoring error cycling)
+    M0_TAIL3: Dec  8 15:57:37 ... (last lines of the rotated file)
+
+Probe E (live /var/log/messages - is the loop STILL running?):
+  echo ===M_LIVE===; grep -cE 'Monitoring error|Reattaching|Resynchronizing' /var/log/messages 2>&1
+  echo ===M_LIVE_TAIL===; tail -3 /var/log/messages 2>&1
+
+  RESULT:
+    M_LIVE: 381 loop lines in the CURRENT /var/log/messages (since 15:57:37)
+    M_LIVE_TAIL:
+      Dec  8 16:13:30 saphir-av-eset user.err start-direct-mount.py: the XenStore connection is dead (Error(22, 'Invalid argument')); rebuilding it and resynchronizing the watches
+      Dec  8 16:13:30 saphir-av-eset user.err start-direct-mount.py: the XenStore connection died 3 times in 60 s; giving up, suspending the monitor for 30 s
+      Dec  8 16:13:41 saphir-av-eset auth.info login[3921]: root login on 'hvc0'
+
+Probe F (give-up / dead-connection cadence):
+  echo ===GIVEUP_M0===; grep -cE 'giving up' /var/log/messages.0 2>&1
+  echo ===GIVEUP_M===; grep -cE 'giving up' /var/log/messages 2>&1
+  echo ===DEAD_M0===; grep -cE 'XenStore connection is dead' /var/log/messages.0 2>&1
+  echo ===DEAD_M===; grep -cE 'XenStore connection is dead' /var/log/messages 2>&1
+  echo ===LASTGIVEUP===; grep -E 'giving up' /var/log/messages 2>&1 | tail -2
+  echo ===LASTDEAD===; grep -E 'XenStore connection is dead' /var/log/messages 2>&1 | tail -2
+
+  RESULT:
+    GIVEUP_M0: 70
+    GIVEUP_M:  37
+    DEAD_M0:   210
+    DEAD_M:    111
+    LASTGIVEUP:
+      Dec  8 16:15:32 saphir-av-eset user.err start-direct-mount.py: the XenStore connection died 3 times in 60 s; giving up, suspending the monitor for 30 s
+      Dec  8 16:16:03 saphir-av-eset user.err start-direct-mount.py: the XenStore connection died 3 times in 60 s; giving up, suspending the monitor for 30 s
+    LASTDEAD:
+      Dec  8 16:13:30 saphir-av-eset user.err start-direct-mount.py: the XenStore connection is dead (Error(22, 'Invalid argument')); rebuilding it and resynchronizing the watches
+      (continues through 16:24:46 in the latest probe)
+
+Probe G (I/O sanity - is the sshfs mount still healthy despite the loop?):
+  echo ===ESET_IO===; wc -c '/media/usb/BIOS/M-C9549GGPA-1003.0[FED9].img' 2>&1
+
+  RESULT:
+    ESET_IO: 8797568  /media/usb/BIOS/M-C9549GGPA-1003.0[FED9].img
+    (matches the section-1 baseline exactly - the mount is healthy and readable)
