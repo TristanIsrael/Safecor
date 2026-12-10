@@ -320,6 +320,16 @@ class XenStore:
             self.__can_run = True
             Thread(target=self.__do_monitor, daemon=True).start()
 
+    def monitor_domid(self, domain_name:str, token:str, callback: Callable[[Optional[int]], None]):
+        key_path = f"/local/domain/system/domids/{domain_name}"
+        parent_path = key_path.rsplit("/", 1)[0] or "/"
+        self.__watches[token] = (callback, key_path, parent_path)
+        self.__sync_watches(token)
+
+        if not self.__monitoring_running:
+            self.__can_run = True
+            Thread(target=self.__do_monitor, daemon=True).start()
+
     def stop(self) -> None:
         """Stops the dispatch of monitoring callbacks.
 

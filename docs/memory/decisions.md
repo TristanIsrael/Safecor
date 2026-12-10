@@ -29,3 +29,25 @@ instructions, the sheet wins.
 **Alternatives considered**: none (user instruction, not an engineering trade-off).  
 **Evidence**: direct user statement in the coordinator session, 2026-12-07.
 This is a decision/convention, not an experimentally derived fact.
+
+## Hardware test runs — recovery of a stuck DomU is via forced API restart only
+
+**Date**: 2026-12-10  
+**Source**: run-24 notes, re-verified in run 26 (Saphir, Xen 4.21.3).
+
+**Convention**: A stuck DomU (e.g. stale-mount D-state read deadlock, F23-2 /
+#280) is recovered **only** by a *forced* API restart:
+`restart_domain("<name>", forced=True)`. A non-forced restart does not clear
+the stuck state.
+
+**Verified procedure (run 26, 2026-12-10)**: deploy `/tmp/forced-restart-<name>.py`
+(base64+tee) → `sudo -n python3` (root required: `/tmp/mqtt-dom0.sock` is
+`mosquitto:mosquitto` `srwxrwx---`, `admin` not in the group). Script:
+`Api().start(MqttFactory.create_mqtt_client_dom0("id"),
+domain_identifier="Dom0")` + `restart_domain("<name>", forced=True)`. Result:
+new domid, fresh boot, new sshfs (S-state), no D-state head, mount readable.
+WRL +1 one-shot burst (expected).
+
+**Scope**: all future hardware test runs on the Saphir appliance.  
+**Evidence**: run-24 notes; re-verified in run 26 §7 (forced restart of the
+stuck clamav DomU, 2026-12-10).

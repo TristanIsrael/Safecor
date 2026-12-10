@@ -59,7 +59,9 @@ triggers the build.
 
 **Proposed, NOT implemented — do not treat as a solution**: add
 `fetch-depth: 0` to the checkout step in `build-all.yml` so push-event
-`git diff before..sha` works. Unverified; no run has confirmed it.
+`git diff before..sha` works. Unverified; no run has confirmed it. (Still
+pending as of run 26, 2026-12-10; the `workflow_dispatch` + `force-safecor-lib`
+workaround above remains the verified path.)
 
 ## Deploy a new safecor-lib version to the Saphir appliance (Dom0 + DomUs)
 
@@ -203,6 +205,42 @@ live (watch logger started after the oscillation stopped).
   txn commits in the rebuild path or give AV DomUs WRL headroom; (2) AV-side
   — throttle/batch the xenbus write rate.
 
+### Amplifier fix (2.0-r5) — VALIDATED on Saphir (2026-12-10, run 26)
+
+**Verified**: 2026-12-10, hardware test run 26 (Saphir, Xen 4.21.3,
+safecor-lib 2.0-r5, commit `1a56d04` / branch `fix/domu-sshfs-event-heal`).
+
+The 2.0-r5 bounded-rebuild backoff (FS-1, `_xenstore.py`) **removes the
+library-level amplifier** (the Q-OPEN-1 self-debiter rebuild/resync loop).
+Evidence across the full run (cold boot + steady state + sys-usb restart +
+clamav reboot + USB replug + forced restart):
+
+- WRL post-boot count: 3 (boot baseline) → 4 → 5 → 6. **Every** new line is a
+  **one-shot domain-creation burst** (identical shape to the boot baseline: a
+  single `write rate limit: domain N is affected` at the moment a domain is
+  (re)created). **No sustained RS/NIF oscillation** at any checkpoint.
+- **No xenstored restart** for the entire run: PID 3704 throughout.
+- **Domids stable** at every checkpoint (no stale-domid re-pin).
+
+This validates the **amplifier removal**. The AV writer (H-B) is **not in this
+repo** and is **not changed** by 2.0-r5 — if the AV writer alone can still
+deplete WRL credit, a flood may still occur (the persistent watch logger
+captures the writer node path live in that case). The run validates the
+amplifier removal, not the AV writer.
+
+**Residual / new finding — F26-1 (OPEN, root cause not established)**: after
+the §4 clamav reboot, the DirectMountManager's XenStore channel watch entered
+a **sustained client-side E2BIG loop** (the known F24-2 ring-buffer overflow,
+**not** a WRL flood). 582 lines as of 16:27 UTC (~1 per 5 s), give-ups at
+14:08:34 and 14:15:50 (30 s suspension each), re-arm ~30 s later. **No Dom0
+WRL line** is produced by this loop (the 2.0-r5 bounded-rebuild backoff
+prevents it from becoming a Dom0 flood). Consequence: the channel watch is
+dead, so the DirectMountManager **cannot detect a USB replug and re-arm** —
+this **blocks the §5 USB-replug self-heal** (the stale mount never heals).
+Cleared by a forced restart of the DomU. **Status: OPEN — root cause not
+established; not a 2.0-r5 regression, a pre-existing client-side condition.**
+See `SESSIONS/run-26.md`.
+
 ## DomU liveness — `-b----` state is normal (procedural correction)
 
 **Verified**: 2026-12-08, run 25, user correction.
@@ -217,6 +255,31 @@ Note: on the Saphir appliance (Xen 4.21.3 / kernel 6.18.66-0-lts) `xl
 console` requires a TTY; the working invocation form is:
 `sshpass -e ssh -tt "$SAPHIR_USER@$SAPHIR_HOST" "sudo -n timeout 40 xl console <name>"`
 with stdin piped via sleeps.
+
+## USB replug recovery — unbind/rebind when sysfs rescan fails (run 26)
+
+**Verified**: 2026-12-10, hardware test run 26 (Saphir, Xen 4.21.3).
+
+The run-24 sysfs replug (`echo 1 > /sys/block/sda/device/delete` +
+`echo 1 > /sys/class/scsi_host/host0/scan`) **removed the disk but the rescan
+failed with EINVAL** (async SCSI removal still in progress ~2 s after the
+delete), so the disk did **not** come back. The disk was absent for ~48 min.
+
+**WORKAROUND (verified 2026-12-10)** — unbind/rebind the USB *interface*
+(not the block device):
+
+```
+echo 3-2:1.0 > /sys/bus/usb/drivers/usb/unbind
+echo 3-2:1.0 > /sys/bus/usb/drivers/usb/bind
+```
+
+Result: `/dev/sda` + `/dev/sda1` recreated (host0), udev then remounted
+`/media/usb/BIOS` (vfat rw). See `artifacts/run-26/recover3.sh`.
+
+**Note**: this recovers the **disk** (sys-usb side). It does **not** heal the
+**DomU-side** stale `/media/usb` sshfs mount — that remains blocked by the
+F26-1 E2BIG loop (dead channel watch) and is only cleared by a forced DomU
+restart.
 
 ## NFR observation — GUI operator latency (Saphir)
 
