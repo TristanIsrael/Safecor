@@ -2,7 +2,7 @@
 
 > **Scope**: the design policy for the security of Safecor and of the products made on Safecor (offline copy of the Wiki `Security` page, with the v2 state).
 >
-> **Last updated**: 2026-12-02
+> **Last updated**: 2026-12-11
 
 ## Security strategy
 
@@ -69,3 +69,13 @@ The ciphering process relies on [cryptsetup (LUKS)](https://gitlab.com/cryptsetu
 - **XenStore access, no `doas`**: the Python code reaches xenstore through the `XenStore` class (libxenstore — NFR-4), so no `doas` escalation is involved. The device-node grant is per side: on **Dom0** the `KERNEL=="xenbus"` udev rule in `99-safecor.rules` gives `/dev/xen/xenbus` `0660` to the `safecor` group (with the service initd repeating the `chgrp`/`chmod` as a fallback — [ADR 0007](../architecture/decisions/0007-dom0-xenbus-grant.md)); on the **DomUs** each controller initd applies the same grant to its own node. The old `doas` grant of the vchan tunnel manager is gone from the package, and the `post-install`/`post-deinstall` hooks remove the orphaned `/etc/doas.d/svc-vchan-tunnels.conf` left by older installs (design rule #10 — run 21 found the orphan surviving an upgrade).
 - **Residual: the xenstored TCP listener**: `xenstored` also listens for TCP connections on `127.0.0.1:8118` (the Xen default). That loopback-only path into the Dom0 xenstore is not closed by the device-node grant (run 21 showed a Dom0 service reading/writing xenstore while `/dev/xen/xenbus` was `root:root`, consistent with libxenstore falling back to it). It is confined to the Dom0 loopback; closing it would require disabling the listener in the xenstored options, a platform-wide change out of scope for the #275 fixes — tracked as a residual in [ADR 0007](../architecture/decisions/0007-dom0-xenbus-grant.md).
 - **libvirt removal (issue #265)**: `libvirtd` currently runs on Dom0 as a query-only daemon; removing it is planned to reduce the attack surface (design rule #10) — see [../architecture/decisions/0005-remove-libvirt-from-dom0.md](../architecture/decisions/0005-remove-libvirt-from-dom0.md).
+
+## Security findings tracking
+
+Concise tracker of the security findings recorded against the project (the detailed audits live in [audits/](audits/); the per-run findings in `../plans/test-channels-migration/`). Finding IDs are per audit flow: the previous **SEC-001** (unsanitized USB volume label — path traversal over sys-usb) is a **different** finding, **CLOSED** 2026-12-04 (see `../plans/mdev-replug-selfheal/design-note.md`).
+
+| ID | Severity | Finding | Status | Date |
+|----|----------|---------|--------|------|
+| SEC-001 (2026-12-11 DomU audit) | HIGH | The OpenRC `direct-mount` service (DomU) runs the `DirectMountManager` as **root**: no `user=`/`--user` in `direct-mount.initd`, and the package `post-install` creates only `svc-restart-monitor` — violating the hardening rule above (the same rule is restated in `../development/building.md`). **Pre-existing — not a regression of the #279 simplification (`d289adf`).** | Open — tracked in issue #283 | 2026-12-11 |
+
+**SEC-001 remediation direction**: create the `svc-direct-mount` service account in the `safecor-domu-base` `post-install` (as `svc-restart-monitor` already does) and run the manager unprivileged with `--user` in `direct-mount.initd`; `fusermount3` is setuid, so the unprivileged unmount still works.

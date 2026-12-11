@@ -15,6 +15,8 @@
 
 **Test baselines** (no Python change required by documentation work): the emulator suite passes (a few pre-existing GUI failures are tracked separately); the library suite has a known flaky baseline — compare against it, do not chase single failures.
 
+**Coverage measurement and known local failures**: `python/lib/.venv` has no `pytest-cov` installed — measure coverage with `coverage run --source=<pkg> -m pytest …` then `coverage report -m`. On a macOS dev host, the `tests/test_system.py` failures and the `test_libvirt_helper.py` collection error are **pre-existing environment artifacts** (verified against an unmodified tree — no product impact): compare against the known baseline, do not chase them.
+
 **Hardware run sheets**: the channels→vchan migration (version 2) is validated on real hardware with run sheets in `docs/plans/test-channels-migration/` (one file per run: environment, checks, findings, resolutions).
 
 **Generic hardware test sheets**: reusable per-feature validation checklists for physical appliances (no regression checks) live in `docs/testing/` — see its [README](../testing/README.md). The global sheet [safecor-features.md](../testing/safecor-features.md) covers the whole function catalogue (one item per catalogue ID, from system information to the destructive shutdown); the per-area sheets in `docs/testing/features/` (storage & disks, repository, system & workflow, energy & settings, component discovery & logging, debugging & input, topology & environment, direct USB mount) cover targeted runs. Each sheet supports two observation modes: an MQTT client over the network (the Dom0 TCP 1883 listener, debug mode only) or the debug serial port only.
