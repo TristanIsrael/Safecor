@@ -444,7 +444,7 @@ class DirectMountManager:
     #
     def __worker_loop(self) -> None:
         while self.__running:
-            self.__work_event.wait(timeout=0.5)
+            self.__work_event.wait(timeout=1.0)
             self.__work_event.clear()
             try:
                 if self.__identity_change_requested:
@@ -814,44 +814,36 @@ class DirectMountManager:
         """Kills the sshfs session group after a channel identity change.
 
         The sshfs process was started in its own session
-        (``start_new_session=True``): a SIGTERM to the whole process group
-        (bounded wait, then SIGKILL) takes down sshfs and the
-        vchan-socket-proxy child with it — the session is pinned to the
-        old channel, so an in-place reconnect is impossible. The mount is
-        unmounted and cleared: the watchdog (blocked on the sshfs process)
-        and/or the next worker wake remount it against the new channel.
+        (``start_new_session=True``): a single SIGKILL to the whole
+        process group takes down sshfs and the vchan-socket-proxy child
+        with it (decisive, no SIGTERM escalation — the processes are
+        stateless, there is nothing to flush) — the session is pinned to
+        the old channel, so an in-place reconnect is impossible. The
+        mount is unmounted and cleared: the watchdog (blocked on the
+        sshfs process) and/or the next worker wake remount it against
+        the new channel.
         """
-        # The slow process-group kill (SIGTERM, bounded wait, SIGKILL)
-        # runs outside the mount lock: it can block for up to 20 s and
-        # must not stall the watchdog's remount. The state mutations
-        # (process handle, unmount, mounted flag) are atomic under the
-        # lock: they must not interleave with the watchdog's __remount,
-        # which reads/writes the same fields.
+        # The process-group kill is fast (SIGKILL, no bounded wait), so
+        # the whole kill + state mutation runs under the mount lock: it
+        # must not interleave with the watchdog's __remount, which
+        # reads/writes the same fields.
+        #
+        # NOTE: ``self.__sshfs_process`` is intentionally NOT set to None
+        # here. The watchdog (blocked on ``proc.wait()``) uses the check
+        # ``self.__sshfs_process is not proc`` to detect that the worker
+        # already replaced the process (double-remount coordination). If
+        # we set it to None, the watchdog would see the process "changed"
+        # and return without remounting; the worker would still remount
+        # on its next periodic wake (~1 s), but keeping the handle gives
+        # an immediate watchdog remount and avoids a redundant worker
+        # attempt.
         with self.__mount_lock:
             proc = self.__sshfs_process
-        if proc is not None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass  # Already gone: proceed to the unmount cleanup.
-            else:
+            if proc is not None and proc.poll() is None:
                 try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        self.__log(
-                            "error",
-                            "the sshfs session group did not die after "
-                            "SIGKILL, unmounting anyway",
-                        )
-        with self.__mount_lock:
-            self.__sshfs_process = None
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass  # Already gone: proceed to the unmount cleanup.
             self.__unmount()
             self.__mounted = False
         self.__log(
@@ -895,24 +887,29 @@ class DirectMountManager:
     def __unmount_mount_locked(self) -> None:
         """The unmount body (the caller holds the mount lock).
 
-        Unmount any residual mount: sshfs unmounts itself on a clean
-        exit, but a killed sshfs (an operator intervention, or any
-        future kill path) leaves the FUSE mount in place, and the
-        remount would stack on it (issue #280: with no in-place
-        reconnect, every session loss is a process death that funnels
-        through the remount paths). Best-effort and fast when the mount
-        is already gone.
+        Kills the sshfs session group with a single SIGKILL (decisive,
+        no SIGTERM escalation): sshfs is started in its own session
+        (``start_new_session=True``), so the process group is exactly
+        the session tree — sshfs and its ``vchan-socket-proxy`` child
+        (issue #279: a kill of the sshfs PID alone orphaned the proxy,
+        which kept holding the single-connection vchan channel and
+        blocked every subsequent remount). The kill is fast (no bounded
+        wait), so it stays under the mount lock. This path covers the
+        unmount, the remount and the service stop (initd SIGTERM →
+        ``stop()`` → ``__unmount_mount()``).
+
+        A SIGKILLed sshfs cannot unmount itself, so ``__unmount``
+        handles the dead-but-mounted FUSE mount (lazy fallback).
         """
-        if self.__sshfs_process is not None:
+        proc = self.__sshfs_process
+        if proc is not None and proc.poll() is None:
             try:
-                self.__sshfs_process.terminate()
-                self.__sshfs_process.wait(timeout=10)
-            except (subprocess.TimeoutExpired, OSError):
-                try:
-                    self.__sshfs_process.kill()
-                except OSError:
-                    pass
-            self.__sshfs_process = None
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                # The session is already gone (a race with the watchdog
+                # or an operator kill): proceed to the unmount cleanup.
+                pass
+        self.__sshfs_process = None
 
         self.__unmount()
         self.__mounted = False
@@ -965,6 +962,20 @@ class DirectMountManager:
             self.__log("warning", f"cannot write the vchan script: {e}")
             return False
 
+    def __is_mount_point_busy(self, mount_point: str) -> bool:
+        """True if the path is currently a mount point.
+
+        ``mountpoint -q`` exits 0 when the path is a mount point, 1 when
+        it is not. A missing binary or any other failure is treated as
+        "not a mount point" (the mount proceeds and sshfs reports the
+        conflict if there is one).
+        """
+        try:
+            result = subprocess.run(["mountpoint", "-q", mount_point], timeout=5)
+            return result.returncode == 0
+        except (subprocess.SubprocessError, OSError):
+            return False
+
     def __mount(self) -> bool:
         """Mount the USB folder via sshfs over vchan.
 
@@ -987,6 +998,25 @@ class DirectMountManager:
         except OSError as e:
             self.__log("warning", f"cannot create the mount point: {e}")
             return False
+
+        # A residual dead mount (a SIGKILLed sshfs that could not be
+        # unmounted, issue #279) would make the new sshfs fail or stack
+        # on it (issue #280): verify the point is actually free before
+        # starting, and unmount the residual if it is still there.
+        if self.__is_mount_point_busy(mount_point):
+            self.__log(
+                "warning",
+                f"{mount_point} is still mounted, unmounting the residual "
+                "mount before the remount",
+            )
+            self.__unmount()
+            if self.__is_mount_point_busy(mount_point):
+                self.__log(
+                    "warning",
+                    f"{mount_point} is still mounted after the unmount, "
+                    "the mount is aborted",
+                )
+                return False
 
         try:
             # start_new_session: sshfs and its vchan-socket-proxy child run
@@ -1024,12 +1054,42 @@ class DirectMountManager:
         return False
 
     def __unmount(self) -> None:
-        """Unmount the sshfs mount point."""
+        """Unmount the sshfs mount point.
+
+        A SIGKILLed sshfs cannot unmount itself (issue #279): the FUSE
+        mount is left dead but still mounted. ``fusermount -u`` usually
+        succeeds (the kernel aborts the in-flight requests of the dead
+        FUSE connection), but it can fail with EBUSY (a process still
+        holds the mount) or time out — in that case fall back to a
+        **lazy** unmount (``fusermount -uz``, then ``umount -l``): the
+        mount is detached from the namespace immediately and freed when
+        the last reference drops. The next mount is guarded by the
+        ``mountpoint`` check in ``__mount_locked`` (issue #280).
+
+        A natural sshfs exit (a clean session loss) unmounts itself: the
+        mount point is already free, and the unmount is a no-op (no
+        ``fusermount`` spawn, no misleading warning).
+        """
         mount_point = Constants.USB_MOUNT_POINT
+        if not self.__is_mount_point_busy(mount_point):
+            return
         try:
-            subprocess.run(["fusermount", "-u", mount_point], timeout=10)
+            result = subprocess.run(["fusermount", "-u", mount_point], timeout=10)
+            if result.returncode == 0:
+                return
         except (subprocess.SubprocessError, OSError):
+            pass
+        for command in (
+            ["fusermount", "-uz", mount_point],
+            ["umount", "-l", mount_point],
+        ):
             try:
-                subprocess.run(["umount", mount_point], timeout=10)
+                result = subprocess.run(command, timeout=10)
+                if result.returncode == 0:
+                    return
             except (subprocess.SubprocessError, OSError):
                 pass
+        self.__log(
+            "warning",
+            f"cannot unmount {mount_point} (even lazily), the mount point may be busy",
+        )
