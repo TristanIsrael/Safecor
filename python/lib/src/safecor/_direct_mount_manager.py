@@ -671,11 +671,6 @@ class DirectMountManager:
     def __mount_locked(self) -> bool:
         """The mount body (the caller holds the mount lock)."""
         mount_point = Constants.USB_MOUNT_POINT
-        try:
-            os.makedirs(mount_point, exist_ok=True)
-        except OSError as e:
-            self.__log("warning", f"cannot create the mount point: {e}")
-            return False
 
         try:
             # start_new_session: sshfs and its vchan-socket-proxy child run
