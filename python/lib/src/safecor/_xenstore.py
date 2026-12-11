@@ -331,6 +331,7 @@ class XenStore:
                 self.__xs.watch(parent_path, token)
         except Exception as exc:
             self.__log_token_error(token, f"Reattaching the watch failed: {exc!r}")
+            self.__log_token_error(token, f"Token:{token}")
             raise
 
     def __resync_all_watches(self) -> None:
