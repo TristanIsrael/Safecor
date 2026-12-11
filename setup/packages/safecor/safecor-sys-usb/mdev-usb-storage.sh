@@ -91,28 +91,17 @@ kill_sessions() {
             term_pids="$term_pids $p"
         fi
     done
+
     if [ -z "$term_pids" ]; then
         log "refresh: no sftp session to terminate"
         return 0
     fi
     
     for p in $term_pids; do
-        if kill -TERM "$p" 2>/dev/null; then
-            log "refresh: SIGTERM $p"
+        if kill -KILL "$p" 2>/dev/null; then
+            log "refresh: SIGKILL $p"
         else
-            log "refresh: SIGTERM $p failed (exited?)"
-        fi
-    done
-
-    sleep 1
-
-    for p in $term_pids; do
-        if kill -0 "$p" 2>/dev/null; then
-            if kill -KILL "$p" 2>/dev/null; then
-                log "refresh: SIGKILL $p (survived SIGTERM)"
-            else
-                log "refresh: SIGKILL $p failed (exited?)"
-            fi
+            log "refresh: SIGKILL $p failed (exited?)"
         fi
     done
 }
@@ -230,6 +219,8 @@ elif [ "$ACTION" = "change" ] && [ -n "$FS" ]; then
     # was re-probed, e.g. after a partial unplug).
     mount_disk
     kill_sessions # We must kill existing sessions after the mount
+elif [ "$ACTION" = "clean" ]; then
+    kill_sessions
 fi
 
 # Refresh the SFTP sessions: UNCONDITIONAL, after the branch work.
