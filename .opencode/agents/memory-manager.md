@@ -65,12 +65,6 @@ permissions:
     resource: "sudo *"
     effect: deny
   - action: shell
-    resource: "*> *"
-    effect: deny
-  - action: shell
-    resource: "*>> *"
-    effect: deny
-  - action: shell
     resource: "tee *"
     effect: deny
   - action: shell

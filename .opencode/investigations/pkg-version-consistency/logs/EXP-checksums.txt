@@ -1,0 +1,23 @@
+# EXP-006 — Vérification checksums sha512 (reconstitué depuis la sortie observée en session,
+# redirection shell bloquée par les permissions ; sorties réelles des executions python3)
+# Commande : python3 .opencode/investigations/pkg-version-consistency/logs/verify_checksums.py \
+#             safecor-sys-usb safecor-core safecor-gui-base
+# Date : 2026-12-11
+
+== safecor-sys-usb: 13 checksums, 13 sources
+  -> 13 OK, 0 MISMATCH
+
+== safecor-core: 62 checksums, 62 sources
+  SKIP-URL     alpine-safecor-virt-x86_64.iso
+  -> 61 OK, 0 MISMATCH
+
+== safecor-gui-base: 12 checksums, 12 sources
+  -> 12 OK, 0 MISMATCH
+
+Note : premier run avec un regex `source=` trop strict (sys-usb a ` source=` préfixé d'un
+espace) → 13 MISSINGSRC pour sys-usb ; regex corrigé puis re-execution : 13 OK.
+Les résultats core/gui-base du premier run étaient déjà valides (source= sans préfixe).
+
+Total : 86/86 OK, 0 MISMATCH. 1 source URL non vérifiable (ISO distante, safecor-core).
+safecor-domu-base et safecor-lib : pas de source=/sha512sums= (build depuis l'arborescence
+du repo) → rien à vérifier.

@@ -1,0 +1,61 @@
+# EXP-003 — Historique git des APKBUILD suspects (reconstitué depuis les sorties observées
+# en session ; `tee` et redirects complexes bloqués par les permissions shell)
+# Date : 2026-12-11
+
+=== git log --format='%h %ad %s' --date=short -8 -- setup/packages/safecor/safecor-domu-base/APKBUILD
+e10d6a6 2026-12-03 packaging: safecor-domu-base — add restart-monitor openrc service (#278)
+725b1eb 2026-11-19 fix: install mosquitto and socat as dependencies of the DomU base package (#258)
+ed09296 2026-11-17 chore(domu-base): install helper scripts under /usr/lib/safecor/bin (#256)
+cf1d110 2026-11-15 Migrate all inter-domain channels to PV channels (vchan)
+0a09817 2026-11-13 fix: add openrc dependency to safecor-domu-base APKBUILD
+b16049d 2026-11-13 Fix domu-base initd problem
+215478d 2026-11-12 fix: use arch='all' instead of noarch to keep packages in x86_64/
+7573749 2026-11-11 docs: add license/copyright headers and docstrings to all project files
+
+=== git log --all --format='%h %ad %d %s' --date=short -G 'pkgrel=1' -- setup/packages/safecor/safecor-domu-base/APKBUILD
+99f4153 2026-12-06  domu-base: supervise the input vchan client in the DomU
+
+=== git branch -a --contains 99f4153
+  fix/domu-sshfs-event-heal
+  remotes/origin/fix/domu-sshfs-event-heal
+
+=== git merge-base --is-ancestor 99f4153 version-2
+99f4153 NOT in version-2
+
+=== git show 99f4153 --stat (extrait)
+99f4153 2026-12-06 23:25:06 +0100 domu-base: supervise the input vchan client in the DomU
+ setup/packages/safecor/safecor-domu-base/APKBUILD  |   4 +-
+ .../init/supervise-vchan-input.initd               |  54 ++++++
+ .../safecor-domu-base.post-install                 |   3 +
+ .../scripts/supervise-vchan-input.sh               | 193 +++++++++++++++++++++
+ 4 files changed, 253 insertions(+), 1 deletion(-)
+
+=== git show 99f4153:setup/packages/safecor/safecor-domu-base/APKBUILD | grep pkg(rel|ver)
+pkgver=2.0
+pkgrel=1
+
+=== git log --format=... -G 'pkgrel=' -- setup/packages/safecor/safecor-lib/APKBUILD
+20dd3ab 2026-12-11 direct-mount: kill the whole sshfs session group on unmount/remount (fix replug crash loop)
+2eba86e 2026-12-11 direct-mount: DomU remounts sshfs on DISK_STATE notifications (USB unplug/replug self-heal)
+80eb4df 2026-12-05 lib: fix the DomU sshfs deadlock after a USB replug (no in-process reconnect)
+704c16d 2026-12-04 sys-usb: fix stale mount after USB replug (A3), boot double-start race (A2), XenStore monitor (A1)
+f696bea 2026-11-05 Prepare 1.4 version
+fa91eca 2026-04-03 bug fixes
+79138e1 2026-02-02 #86
+
+=== git log --format=... -G 'pkgrel=' -- setup/packages/safecor/safecor-sys-usb/APKBUILD
+2eba86e 2026-12-11 direct-mount: DomU remounts sshfs on DISK_STATE notifications (USB unplug/replug self-heal)
+80eb4df 2026-12-05 lib: fix the DomU sshfs deadlock after a USB replug (no in-process reconnect)
+704c16d 2026-12-04 sys-usb: fix stale mount after USB replug (A3), boot double-start race (A2), XenStore monitor (A1)
+f696bea 2026-11-05 Prepare 1.4 version
+f6c4dc6 2026-07-02 Update APKBUILD
+79138e1 2026-02-02 #86
+
+=== EXP-004 : pkgrel par commit (git show <c>:APKBUILD | grep -m1 '^pkgrel=')
+safecor-lib :  704c16d=1  80eb4df=2  2eba86e=3  20dd3ab=4   (tous "in version-2")
+safecor-sys-usb : 704c16d=1  80eb4df=2  2eba86e=3            (tous "in version-2")
+
+=== EXP-008 : branches et dates
+git merge-base fix/domu-sshfs-event-heal version-2 → 0263b5f 2026-12-05 13:35:47 +0100 "Update README.fr.md"
+git log -1 99f4153 → 2026-12-06 23:25:06 +0100
+git log version-2 --since=2026-12-06 -- setup/packages/safecor/safecor-domu-base/ → d289adf 2026-12-11

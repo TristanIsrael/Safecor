@@ -1,0 +1,374 @@
+C:Q1HrCE0ntzAv4aw9hqid3mbmH14es=
+P:fuse-archive
+V:1.22-r0
+A:x86_64
+S:58488
+I:137376
+T:Google's FUSE file system for archives and compressed files
+U:https://github.com/google/fuse-archive
+L:Apache-2.0
+o:fuse-archive
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796999287
+D:libarchive lz4-libs zstd-libs libbz2 zlib xz-libs fuse3-libs so:libarchive.so.13 so:libc.musl-x86_64.so.1 so:libfuse3.so.4 so:libgcc_s.so.1 so:libstdc++.so.6
+p:cmd:fuse-archive=1.22-r0
+
+C:Q1Mxh4GhwJMmL4qBSj+OdzIBhmC8Q=
+P:fuse-archive-doc
+V:1.22-r0
+A:noarch
+S:9812
+I:8028
+T:Google's FUSE file system for archives and compressed files (documentation)
+U:https://github.com/google/fuse-archive
+L:Apache-2.0
+o:fuse-archive
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796999287
+i:docs fuse-archive=1.22-r0
+
+C:Q16gkyxyA5rckAdkfPo0/ZJLsY+q0=
+P:linux-safecor-virt
+V:6.18.63-r0
+A:x86_64
+S:44862060
+I:52270600
+T:Linux lts kernel
+U:https://www.kernel.org
+L:GPL-2.0-only
+o:linux-safecor-virt
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1794675454
+D:initramfs-generator linux-firmware-any
+
+C:Q1Hq0VoimMLHcvmczvzlYwgPoOSJA=
+P:linux-safecor-virt-dev
+V:6.18.63-r0
+A:x86_64
+S:21570405
+I:82306884
+T:Headers and script for third party modules for safecor-virt kernel
+U:https://www.kernel.org
+L:GPL-2.0-only
+o:linux-safecor-virt
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1794675454
+D:perl gmp-dev mpc1-dev mpfr-dev elfutils-dev bash flex bison zstd so:libc.musl-x86_64.so.1 so:libcrypto.so.3 so:libelf.so.1 so:libstdc++.so.6 so:libz.so.1
+
+C:Q1xsV0A90Z9FVRtEUZcXkKV2/iXGg=
+P:linux-safecor-virt-doc
+V:6.18.63-r0
+A:noarch
+S:14903898
+I:54309447
+T:Linux lts kernel (documentation)
+U:https://www.kernel.org
+L:GPL-2.0-only
+o:linux-safecor-virt
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1794675454
+i:docs linux-safecor-virt=6.18.63-r0
+
+C:Q1dlRIiCWcTl0+t6eF0PeaaYf6v7o=
+P:py3-paho-mqtt2
+V:2.1.0-r0
+A:x86_64
+S:64149
+I:291149
+T:Python3 MQTT version 3.1/3.1.1/5.0 client class
+U:https://www.eclipse.org/paho/
+L:EPL-1.0
+o:py3-paho-mqtt2
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796999287
+D:python3 python3~3.14
+p:py3.14:paho=2.1.0-r0
+
+C:Q12BN1pzyCilkUgXJnifWg0Awck5c=
+P:py3-paho-mqtt2-pyc
+V:2.1.0-r0
+A:x86_64
+S:113833
+I:331234
+T:Precompiled Python bytecode for py3-paho-mqtt2
+U:https://www.eclipse.org/paho/
+L:EPL-1.0
+o:py3-paho-mqtt2
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796999287
+D:python3~3.14
+i:py3-paho-mqtt2=2.1.0-r0 pyc
+
+C:Q1tU6NOeSPBufDvaKKxep4EAwqIHM=
+P:safecor-alpine-iso
+V:3.21-r3
+A:x86_64
+S:305282270
+I:322961408
+T:Safecor - Alpine ISO images [DEPRECATED]
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-alpine-iso
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1770715853
+D:/bin/sh
+
+C:Q1flgQjxT3nKWe3lwjXnQaRpVtumg=
+P:safecor-container-debian
+V:1.0-r1
+A:x86_64
+S:90294810
+I:90689156
+T:Safecor - LXC Container based on Debian
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-container-debian
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1781807064
+D:/bin/sh
+
+C:Q1XRbHgtLEIAMAAD97b9Hf9KfvM6I=
+P:safecor-core
+V:2.0-r0
+A:x86_64
+S:65566090
+I:74786091
+T:Safecor - Core of the system
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-core
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1797021511
+D:openrc xorriso safecor-lib xen xen-hypervisor qemu-system-x86_64 qemu-ui-gtk seabios abuild pciutils xorg-server gtk+3.0 sdl2 sdl2_image mosquitto mosquitto-openrc mosquitto-clients socat py3-evdev py3-udev feh jq xdotool syslog-ng xrandr font-terminus qemu-hw-display-virtio-gpu-pci qemu-hw-display-virtio-gpu apparmor apparmor-profiles py3-pillow fsverity-utils py3-libvirt libvirt libvirt-xen py3-rich py3-xcffib squashfs-tools eudev /bin/sh
+p:cmd:qemu-system-x86_64.cmd=2.0-r0
+
+C:Q1FUqxxAmiFpM44waNPG4EoRDKML0=
+P:safecor-diag
+V:1.1-r0
+A:noarch
+S:308937
+I:338793
+T:Safecor - Diagnostic tool
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-diag
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1794486512
+D:python3 py3-pyside6 py3-py-cpuinfo py3-psutil fontconfig freetype font-roboto udev udev-init-scripts xen xen-hypervisor /bin/sh
+
+C:Q1Sh7FiVfAFNoKi8pimKQv6v67mZg=
+P:safecor-domu-base
+V:2.0-r0
+A:x86_64
+S:7258
+I:14251
+T:Safecor - Base package for business domain
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-domu-base
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1797021511
+D:openrc shadow sshfs fuse3 xen mosquitto socat doas /bin/sh
+
+C:Q1UyGJbKWvASUyyxFgzn5UTphc2Lc=
+P:safecor-domu-base
+V:2.0-r1
+A:x86_64
+S:10049
+I:23323
+T:Safecor - Base package for business domain
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-domu-base
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796673523
+D:openrc shadow sshfs fuse3 xen mosquitto socat doas /bin/sh
+
+C:Q1fop1MfZd0SsNJ0Qj1GI+x2WY1vQ=
+P:safecor-gui-base
+V:1.4-r0
+A:x86_64
+S:5102
+I:5654
+T:Safecor - Base package for GUI domain
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-gui-base
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796855473
+D:openrc xorg-server xrandr xen xf86-input-libinput xsetroot eudev xdpyinfo xset /bin/sh
+
+C:Q12TxAMAiCCo+yJuZzwPwyFdFIH3g=
+P:safecor-hardening
+V:1.4-r0
+A:x86_64
+S:2132
+I:906
+T:Safecor - Hardening for business Domains
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-hardening
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1797021511
+D:/bin/sh
+
+C:Q1bR8cHO/NNAHZz4w356Z9fH2TpKM=
+P:safecor-lib
+V:2.0-r0
+A:x86_64
+S:265035
+I:812714
+T:Safecor - Python library
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-lib
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1796316070
+D:python3 py3-evdev py3-pyserial py3-paho-mqtt2 py3-udev py3-msgpack py3-psutil dmidecode py3-inotify-simple xen python3~3.14
+p:py3.14:safecor=2.0-r0
+
+C:Q18Q28erPKMdcLVKUQRCMvTO0jsew=
+P:safecor-lib
+V:2.0-r1
+A:x86_64
+S:271909
+I:834302
+T:Safecor - Python library
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-lib
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1796400857
+D:python3 py3-evdev py3-pyserial py3-paho-mqtt2 py3-udev py3-msgpack py3-psutil dmidecode py3-inotify-simple xen python3~3.14
+p:py3.14:safecor=2.0-r1
+
+C:Q1wQHIlZaHC12Cspx54HrCWVKXATg=
+P:safecor-lib
+V:2.0-r2
+A:x86_64
+S:272592
+I:835963
+T:Safecor - Python library
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-lib
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1796855473
+D:python3 py3-evdev py3-pyserial py3-paho-mqtt2 py3-udev py3-msgpack py3-psutil dmidecode py3-inotify-simple xen python3~3.14
+p:py3.14:safecor=2.0-r2
+
+C:Q1inDIypyXiYXryLeL1kPl4wT0/sM=
+P:safecor-lib
+V:2.0-r3
+A:x86_64
+S:278566
+I:856663
+T:Safecor - Python library
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-lib
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1796982172
+D:python3 py3-evdev py3-pyserial py3-paho-mqtt2 py3-udev py3-msgpack py3-psutil dmidecode py3-inotify-simple xen python3~3.14
+p:py3.14:safecor=2.0-r3
+
+C:Q1hLt7lpDL9Vy0kYE4CANm+mwRQA4=
+P:safecor-lib
+V:2.0-r4
+A:x86_64
+S:270671
+I:830008
+T:Safecor - Python library
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-lib
+m:Tristan Isra..l <tristan.israel@alefbet.net>
+t:1797021511
+D:python3 py3-evdev py3-pyserial py3-paho-mqtt2 py3-udev py3-msgpack py3-psutil dmidecode py3-inotify-simple xen python3~3.14
+p:py3.14:safecor=2.0-r4
+
+C:Q1hUuuuJ2esqGsqwcxcXOmUazSbsg=
+P:safecor-sys-usb
+V:2.0-r0
+A:x86_64
+S:8504
+I:13491
+T:Safecor - USB proxy virtual machine
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-sys-usb
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796316070
+D:openrc safecor-lib safecor-domu-base eudev socat fuse-archive fuse3 doas coreutils ntfs-3g xen openssh-sftp-server bubblewrap setpriv /bin/sh
+
+C:Q1jch/dU+mCtyAF9nYOaQp4WF/Ksw=
+P:safecor-sys-usb
+V:2.0-r1
+A:x86_64
+S:11514
+I:22276
+T:Safecor - USB proxy virtual machine
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-sys-usb
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796400857
+D:openrc safecor-lib safecor-domu-base eudev socat fuse-archive fuse3 doas coreutils ntfs-3g xen openssh-sftp-server bubblewrap setpriv /bin/sh
+
+C:Q1a2G7k2YxC4yRQMs/2J9Kztkn4IA=
+P:safecor-sys-usb
+V:2.0-r2
+A:x86_64
+S:11642
+I:22603
+T:Safecor - USB proxy virtual machine
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-sys-usb
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1796855473
+D:openrc safecor-lib safecor-domu-base eudev socat fuse-archive fuse3 doas coreutils ntfs-3g xen openssh-sftp-server bubblewrap setpriv /bin/sh
+
+C:Q12qqxWIE224khyOuti8dJmSWxaJo=
+P:safecor-sys-usb
+V:2.0-r3
+A:x86_64
+S:11637
+I:22470
+T:Safecor - USB proxy virtual machine
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-sys-usb
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1797021511
+D:openrc safecor-lib safecor-domu-base eudev socat fuse-archive fuse3 doas coreutils ntfs-3g xen openssh-sftp-server bubblewrap setpriv /bin/sh
+
+C:Q1MQM9HT9pVX3Rfga/noRq8QokAmk=
+P:safecor-syslog
+V:1.4-r0
+A:x86_64
+S:2852
+I:2112
+T:Safecor - syslog facility for business Domains
+U:https://www.alefbet.net/
+L:MIT
+o:safecor-syslog
+m:Tristan Israël <tristan.israel@alefbet.net>
+t:1797021511
+D:openrc rsyslog rsyslog-uxsock safecor-lib /bin/sh
+
+C:Q18WQ3Dd1sflHR4S7YD8qQEIP1bhs=
+P:xtables-addons-safecor-virt
+V:6.18.63-r0
+A:x86_64
+S:5047946
+I:5086249
+T:Iptables extensions kernel modules
+U:https://inai.de/projects/xtables-addons/
+L:GPL-2.0-or-later
+o:xtables-addons-safecor-virt
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1794687318
+D:linux-safecor-virt=6.18.63-r0
+i:linux-safecor-virt=6.18.63-r0 xtables-addons
+

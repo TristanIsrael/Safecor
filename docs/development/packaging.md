@@ -2,7 +2,7 @@
 
 > **Scope**: the packaging rules for a product based on Safecor — the official repository, the product packages, the local signed repository, and provisioning.
 >
-> **Last updated**: 2026-11-20
+> **Last updated**: 2026-12-11
 >
 > **Companion**: [building.md](building.md) for the Safecor-side build rules (versioning, APKBUILD, checksums).
 
@@ -37,6 +37,21 @@
 | `safecor-tests` / `safecor-tests-gui` | The functional and non-regression tests application and its GUI. |
 
 > `safecor-alpine-iso` is **deprecated** (replaced by `safecor-alpine-virt` + the virt ISO).
+
+### Repository publication: edge vs main
+
+Verified during the `safecor-domu-base` version-inconsistency incident (December 2026, investigation `.opencode/investigations/pkg-version-consistency/`, report.md):
+
+- The **edge** repository (`https://alefbet.net/github/safecor/edge/x86_64`) receives builds from **multiple git branches** (observed: `version-2` and the feature branch `fix/domu-sshfs-event-heal` both published into it) **without purging the obsolete `.apk` files**. Its `APKINDEX` therefore lists several entries per package (e.g. `safecor-lib` ×5, `safecor-sys-usb` ×4, `safecor-domu-base` ×2 on 2026-12-11).
+- The **root** repository (`https://alefbet.net/github/safecor/`) serves the `main` branch builds (the 1.4-rX series, noarch packages like `safecor-splash` 1.4-r0).
+- Consequence (`apk` behavior, verified): `apk` resolves the **highest pkgrel regardless of build date** — an old build from a branch with a bumped `pkgrel` wins over a newer build of the same version with a lower `pkgrel` (observed: `safecor-domu-base 2.0-r1` built 2026-12-07 from an unmerged feature branch won over `2.0-r0` built 2026-12-11 from `version-2`).
+- Known consequence: packages present in the root repository were never rebuilt/published in edge (`safecor-splash`, `safecor-tests`, `safecor-tests-gui` 1.4-r0 absent from edge).
+
+**Open incident (awaiting decision, 2026-12-11)**: the `safecor-domu-base` duplicate in edge (`2.0-r0` 2026-12-11 21:38 and `2.0-r1` 2026-12-07 20:58, both re-verified in the parsed `APKINDEX`). Options presented: (a) purge the `r1` `.apk` and regenerate the index; (b) merge the feature branch and publish a `2.0-r2`; (c) both, plus a publication process (purge obsolete `.apk` before regenerating the index; a single editing branch per repository). Local `sha512sums` verified 86/86 OK — checksums are not involved.
+
+> Deduced (not confirmed): the `2.0-r1` build correlates with commit `99f4153` on `fix/domu-sshfs-event-heal` (inferred from build dates, `.apk` size and the uniqueness of the pkgrel bump; the build servers were not inspected).
+
+For the diagnostic procedure used on this incident, see [../knowledge-base/diagnose-apk-repo-version-inconsistency.md](../knowledge-base/diagnose-apk-repo-version-inconsistency.md).
 
 ## Packaging a product
 
