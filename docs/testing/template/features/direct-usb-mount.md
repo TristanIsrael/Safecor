@@ -178,7 +178,7 @@ Result: ____
 
 - On the DomU: `the direct mount component is OFF, unmounting`, then `unmounted`; `mount | grep /media/usb` is empty.
 - When the component returns to `READY`: `attempting to mount /media/usb via sshfs`, then `/media/usb mounted (mode=…)`; the content is visible again.
-- (This also exercises the channel identity change: the restarted controller recreates the SFTP channel, and the manager kills the old session tree and remounts.)
+- (This also exercises the unified recovery procedure: the restarted controller recreates the SFTP channel, and the manager kills the old session tree (process-group kill), cleans the residual FUSE mount with a single best-effort `fusermount3 -u`, then remounts — the unified kill/unmount/relaunch procedure (shared `__unmount_mount_locked` body).)
 
 Result: ____
 

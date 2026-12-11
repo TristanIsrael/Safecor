@@ -30,9 +30,11 @@ from safecor import (
     Topics,
 )
 from safecor import _direct_mount_manager as dmm
-from safecor import _xenstore as xs_mod
 
 DOMAIN = "app1"
+
+# The name-mangled prefix of the DirectMountManager private attributes.
+MANGLE = "_DirectMountManager"
 
 
 def _run_result(returncode: int) -> MagicMock:
@@ -338,34 +340,32 @@ class TestWatchdog(DirectMountManagerBase):
         m._DirectMountManager__mounted = mounted
         proc = MagicMock()
         m._DirectMountManager__sshfs_process = proc
-        # The watchdog unmounts any residual mount before the remount
-        # (issue #280); keep it from running fusermount for real.
-        m._DirectMountManager__unmount = MagicMock()
+        # The watchdog delegates the whole recovery (kill + unmount +
+        # relaunch) to __restart_sshfs (issue #280): patch it to observe
+        # the call without running the real kill/unmount/mount.
+        restart = MagicMock()
+        m._DirectMountManager__restart_sshfs = restart
         m._DirectMountManager__work_event.clear()
-        return m, proc
+        return m, proc, restart
 
-    def test_remount_triggered_on_death(self):
-        m, proc = self._setup(ComponentState.READY)
-        remount = MagicMock()
-        m._DirectMountManager__remount = remount
+    def test_restart_triggered_on_death(self):
+        m, proc, restart = self._setup(ComponentState.READY)
         m._DirectMountManager__watchdog()
         proc.wait.assert_called_once()
-        remount.assert_called_once()
+        restart.assert_called_once()
 
-    def test_no_remount_when_worker_already_replaced_process(self):
-        # Double-remount coordination: the worker's DISK_STATE remount
-        # killed this process and already mounted a fresh one (the
+    def test_no_restart_when_worker_already_replaced_process(self):
+        # Double-remount coordination: the worker's DISK_STATE restart
+        # also ends this process and already mounted a fresh one (the
         # current process is no longer the one this watchdog waited on):
-        # the watchdog must not remount a second time.
+        # the watchdog must not restart a second time.
         #
         # The guard compares the process captured at watchdog entry with
         # the current process after wait() returns. The race is simulated
         # by replacing __sshfs_process inside wait()'s side_effect — the
-        # same moment the worker's remount would swap the process in a
+        # same moment the worker's restart would swap the process in a
         # real-thread scenario.
-        m, proc = self._setup(ComponentState.READY)
-        remount = MagicMock()
-        m._DirectMountManager__remount = remount
+        m, proc, restart = self._setup(ComponentState.READY)
         new_proc = MagicMock()
 
         def wait_side_effect():
@@ -374,27 +374,27 @@ class TestWatchdog(DirectMountManagerBase):
 
         proc.wait.side_effect = wait_side_effect
         m._DirectMountManager__watchdog()
-        remount.assert_not_called()
+        restart.assert_not_called()
 
-    def test_no_remount_when_off(self):
-        m, proc = self._setup(ComponentState.OFF)
+    def test_no_restart_when_off(self):
+        m, proc, restart = self._setup(ComponentState.OFF)
         m._DirectMountManager__watchdog()
         proc.wait.assert_called_once()
-        m._DirectMountManager__unmount.assert_not_called()
+        restart.assert_not_called()
         self.assertTrue(m._DirectMountManager__mounted)
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
-    def test_no_remount_when_disabled(self):
-        m, proc = self._setup(ComponentState.READY, disabled=True)
+    def test_no_restart_when_disabled(self):
+        m, proc, restart = self._setup(ComponentState.READY, disabled=True)
         m._DirectMountManager__watchdog()
-        m._DirectMountManager__unmount.assert_not_called()
+        restart.assert_not_called()
         self.assertTrue(m._DirectMountManager__mounted)
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
-    def test_no_remount_when_stopped(self):
-        m, proc = self._setup(ComponentState.READY, running=False)
+    def test_no_restart_when_stopped(self):
+        m, proc, restart = self._setup(ComponentState.READY, running=False)
         m._DirectMountManager__watchdog()
-        m._DirectMountManager__unmount.assert_not_called()
+        restart.assert_not_called()
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
     def test_no_process_is_noop(self):
@@ -404,37 +404,402 @@ class TestWatchdog(DirectMountManagerBase):
         self.assertFalse(m._DirectMountManager__work_event.is_set())
 
 
-class TestRemount(DirectMountManagerBase):
-    """__remount: the single unmount+mount sequence shared by the
-    watchdog (a sshfs death) and the worker (the DISK_STATE events)."""
+class TestRestartSshfs(DirectMountManagerBase):
+    """__restart_sshfs: the single recovery procedure shared by the
+    watchdog (a sshfs death) and the worker (the DISK_STATE events):
+    kill the sshfs process group, clean the residual FUSE mount with a
+    single best-effort ``fusermount3 -u``, then relaunch sshfs and mount
+    (issue #280)."""
 
     def _armed(self, m):
+        """A manager in the "mounted with a live sshfs" state, with the
+        side-effecting primitives patched so the sequence is observable."""
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
         m._DirectMountManager__mount_mode = MountMode.RW
         m._DirectMountManager__mounted = True
-        m._DirectMountManager__sshfs_process = MagicMock()
-        m._DirectMountManager__unmount_mount_locked = MagicMock()
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None  # alive
+        m._DirectMountManager__sshfs_process = proc
         m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
         m._DirectMountManager__mount_locked = MagicMock(return_value=True)
         m._DirectMountManager__start_watchdog = MagicMock()
         m._DirectMountManager__work_event.clear()
-        return m
+        return m, proc
 
-    def test_unmount_then_mount(self):
-        m = self._armed(self.manager)
-        m._DirectMountManager__remount()
-        m._DirectMountManager__unmount_mount_locked.assert_called_once()
+    def _restart(self, m, run_side_effect=None):
+        """Runs __restart_sshfs with os.killpg / subprocess.run scripted."""
+        with (
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", side_effect=run_side_effect) as run,
+        ):
+            m._DirectMountManager__restart_sshfs()
+        return killpg, run
+
+    def test_kill_then_unmount_then_relaunch(self):
+        # The full sequence: killpg(SIGKILL) on the session group, one
+        # fusermount3 -u on the residual mount, then sshfs relaunch.
+        m, proc = self._armed(self.manager)
+        killpg, run = self._restart(m, _run_result(0))
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
+        run.assert_called_once_with(
+            ["fusermount3", "-u", Constants.USB_MOUNT_POINT], timeout=10
+        )
+        m._DirectMountManager__mount_locked.assert_called_once()
+        # The old process handle is cleared (the restart mounts a fresh one).
+        self.assertIsNone(m._DirectMountManager__sshfs_process)
+        self.assertTrue(m._DirectMountManager__mounted)
+        m._DirectMountManager__start_watchdog.assert_called_once()
+        # The worker is woken up by the restart.
+        self.assertTrue(m._DirectMountManager__work_event.is_set())
+
+    def test_mount_failure_stays_unmounted(self):
+        # Mount failure: logged, no watchdog, and the worker retries on
+        # its next 1 s wake (__mounted stays False).
+        m, proc = self._armed(self.manager)
+        m._DirectMountManager__mount_locked = MagicMock(return_value=False)
+        self._restart(m, _run_result(0))
+        self.assertFalse(m._DirectMountManager__mounted)
+        m._DirectMountManager__start_watchdog.assert_not_called()
+
+    def test_vchan_script_failure_skips_mount(self):
+        # The vchan script cannot be written: no mount attempt at all.
+        m, proc = self._armed(self.manager)
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=False)
+        self._restart(m, _run_result(0))
+        m._DirectMountManager__mount_locked.assert_not_called()
+        self.assertFalse(m._DirectMountManager__mounted)
+        m._DirectMountManager__start_watchdog.assert_not_called()
+
+    def test_fusermount_failure_is_tolerated(self):
+        # Best-effort unmount (issue #279/#280): a failing fusermount3 -u
+        # (rc != 0) is logged but does not abort the restart — the mount
+        # attempt proceeds and detects the conflict.
+        m, proc = self._armed(self.manager)
+        killpg, run = self._restart(m, _run_result(1))
+        killpg.assert_called_once()
+        run.assert_called_once()  # still attempted, once, no retry
         m._DirectMountManager__mount_locked.assert_called_once()
         self.assertTrue(m._DirectMountManager__mounted)
         m._DirectMountManager__start_watchdog.assert_called_once()
 
-    def test_mount_failure_stays_unmounted(self):
-        m = self._armed(self.manager)
-        m._DirectMountManager__mount_locked = MagicMock(return_value=False)
-        m._DirectMountManager__remount()
-        self.assertFalse(m._DirectMountManager__mounted)
-        m._DirectMountManager__start_watchdog.assert_not_called()
+    def test_fusermount_timeout_is_tolerated(self):
+        # A timed-out fusermount3 -u is tolerated the same way.
+        m, proc = self._armed(self.manager)
+        killpg, run = self._restart(m, subprocess.TimeoutExpired("fusermount3", 10))
+        killpg.assert_called_once()
+        run.assert_called_once()
+        m._DirectMountManager__mount_locked.assert_called_once()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_dead_process_is_not_killed_but_still_unmounted(self):
+        # proc.poll() != None (already dead): no killpg, but the residual
+        # mount is still cleaned and the relaunch proceeds.
+        m, proc = self._armed(self.manager)
+        proc.poll.return_value = 1  # dead
+        killpg, run = self._restart(m, _run_result(0))
+        killpg.assert_not_called()
+        run.assert_called_once()
+        m._DirectMountManager__mount_locked.assert_called_once()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_no_process_skips_kill_but_still_unmounts(self):
+        # __sshfs_process is None (e.g. the process already exited and the
+        # handle was cleared): no kill, the residual mount is cleaned.
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__mounted = True
+        m._DirectMountManager__sshfs_process = None
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
+        m._DirectMountManager__mount_locked = MagicMock(return_value=True)
+        m._DirectMountManager__start_watchdog = MagicMock()
+        m._DirectMountManager__work_event.clear()
+        killpg, run = self._restart(m, _run_result(0))
+        killpg.assert_not_called()
+        run.assert_called_once()
+        m._DirectMountManager__mount_locked.assert_called_once()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_killpg_race_is_tolerated(self):
+        # The process disappears between poll() and killpg (ProcessLookup
+        # Error): the unmount cleanup still runs.
+        m, proc = self._armed(self.manager)
+        with (
+            patch.object(dmm.os, "killpg", side_effect=ProcessLookupError),
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)),
+            patch.object(
+                m, "_DirectMountManager__generate_vchan_script", return_value=True
+            ),
+            patch.object(
+                m, "_DirectMountManager__mount_locked", return_value=True
+            ) as mount,
+        ):
+            m._DirectMountManager__restart_sshfs()
+        mount.assert_called_once()
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_runs_under_mount_lock(self):
+        # The whole kill -> unmount -> relaunch sequence holds the mount
+        # lock: a concurrent __mount_if_not_mounted cannot interleave.
+        m, proc = self._armed(self.manager)
+        held = []
+
+        def mount_locked():
+            # Inside the mount body the lock must already be held.
+            held.append(m._DirectMountManager__mount_lock.locked())
+            return True
+
+        m._DirectMountManager__mount_locked = mount_locked
+        with (
+            patch.object(dmm.os, "killpg"),
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)),
+            patch.object(
+                m, "_DirectMountManager__generate_vchan_script", return_value=True
+            ),
+        ):
+            m._DirectMountManager__restart_sshfs()
+        self.assertEqual(held, [True])
+
+
+class TestRestartRaceConditions(DirectMountManagerBase):
+    """The two restart races the mount lock and the process-handle
+    clearing must close: a watchdog restart superseded by the worker's
+    DISK_STATE restart (no double restart), and a restart waiting on the
+    lock while the component goes OFF (no transient mount under OFF)."""
+
+    def test_no_second_restart_when_worker_replaced_waited_process(self):
+        # Double-restart race: the worker's DISK_STATE restart holds the
+        # mount lock and kills the session the watchdog is blocked on.
+        # __unmount_mount_locked clears the process handle before the
+        # killpg, so when the watchdog wakes up the field already reads
+        # None: its identity guard detects the replacement and the watchdog
+        # does not restart a second time. The worker's fresh session
+        # survives: exactly one kill, one mount, one watchdog.
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__mounted = True
+
+        waiting = threading.Event()  # the watchdog reached proc.wait()
+        death = threading.Event()  # the worker's killpg ended the session
+        proc1 = MagicMock()
+        proc1.pid = 4242
+        proc1.poll.return_value = None  # alive
+
+        def wait_side_effect(timeout=None):
+            waiting.set()
+            death.wait(timeout)
+            return -9  # killed by SIGKILL
+
+        proc1.wait.side_effect = wait_side_effect
+        m._DirectMountManager__sshfs_process = proc1
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
+        proc2 = MagicMock()
+        proc2.poll.return_value = None
+
+        def mount_locked_side_effect():
+            # The real __mount_locked installs the fresh sshfs handle here.
+            m._DirectMountManager__sshfs_process = proc2
+            return True
+
+        mount_locked = MagicMock(side_effect=mount_locked_side_effect)
+        m._DirectMountManager__mount_locked = mount_locked
+        start_watchdog = MagicMock()
+        m._DirectMountManager__start_watchdog = start_watchdog
+        m._DirectMountManager__work_event.clear()
+
+        watchdog_done = threading.Event()
+
+        def run_watchdog():
+            m._DirectMountManager__watchdog()
+            watchdog_done.set()
+
+        watchdog_thread = threading.Thread(target=run_watchdog, daemon=True)
+        watchdog_thread.start()
+        self.assertTrue(
+            waiting.wait(timeout=5), "the watchdog never reached proc.wait()"
+        )
+
+        # The worker's restart holds the mount lock for its whole sequence;
+        # its killpg ends the session the watchdog is blocked on.
+        with (
+            patch.object(
+                dmm.os, "killpg", side_effect=lambda *args: death.set()
+            ) as killpg,
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)),
+        ):
+            restart_thread = threading.Thread(
+                target=m._DirectMountManager__restart_sshfs, daemon=True
+            )
+            restart_thread.start()
+            restart_thread.join(timeout=10)
+            self.assertFalse(restart_thread.is_alive(), "the worker restart hung")
+
+        # The watchdog woke up on a process it no longer owns (the handle
+        # was cleared before the kill): it returned at its guard instead of
+        # blocking on the lock and restarting a second time.
+        self.assertTrue(
+            watchdog_done.wait(timeout=5),
+            "the watchdog blocked: it restarted a second time",
+        )
+        watchdog_thread.join(timeout=5)
+        self.assertFalse(watchdog_thread.is_alive())
+
+        # The worker's fresh session survived: one kill, one mount, one
+        # watchdog start — no second restart tore it down.
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
+        mount_locked.assert_called_once()
+        start_watchdog.assert_called_once()
+        self.assertIs(m._DirectMountManager__sshfs_process, proc2)
+        self.assertTrue(m._DirectMountManager__mounted)
+
+    def test_no_mount_when_component_goes_off_while_restart_waits_on_lock(self):
+        # OFF-window race: the watchdog's guard is evaluated outside the
+        # mount lock. If the component goes OFF while the restart waits on
+        # the lock (a DISK_STATE restart in flight), the authoritative
+        # re-check under the lock refuses the restart: no transient mount
+        # while the component is OFF.
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        m._DirectMountManager__sshfs_process = proc
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
+        mount_locked = MagicMock(return_value=True)
+        m._DirectMountManager__mount_locked = mount_locked
+        start_watchdog = MagicMock()
+        m._DirectMountManager__start_watchdog = start_watchdog
+        m._DirectMountManager__work_event.clear()
+
+        done = threading.Event()
+
+        def run_restart():
+            # expected_proc: the process the watchdog was waiting on.
+            m._DirectMountManager__restart_sshfs(expected_proc=proc)
+            done.set()
+
+        with (
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)) as run,
+        ):
+            lock = m._DirectMountManager__mount_lock
+            lock.acquire()  # the restart will block on the lock
+            try:
+                restart_thread = threading.Thread(target=run_restart, daemon=True)
+                restart_thread.start()
+                # The component goes OFF after the caller's guard, while
+                # the restart is blocked on the lock.
+                m._DirectMountManager__component_state = ComponentState.OFF
+            finally:
+                lock.release()
+
+            restart_thread.join(timeout=5)
+            self.assertTrue(done.is_set(), "the restart never returned")
+
+        # The re-check under the lock saw OFF: no kill, no unmount, no
+        # mount, no watchdog, and the worker is not woken.
+        killpg.assert_not_called()
+        run.assert_not_called()
+        mount_locked.assert_not_called()
+        start_watchdog.assert_not_called()
+        self.assertTrue(m._DirectMountManager__mounted)  # untouched
+        self.assertFalse(m._DirectMountManager__work_event.is_set())
+
+    def test_restart_refused_under_lock_when_expected_process_replaced(self):
+        # The authoritative re-check under the lock — the second line of
+        # defense behind the watchdog's fast-path guard: a restart called
+        # for a process that is no longer the current one (the worker
+        # already replaced it) is abandoned: no kill, no remount of the
+        # fresh session.
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        fresh = MagicMock()  # the process the worker installed in the meantime
+        m._DirectMountManager__sshfs_process = fresh
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
+        mount_locked = MagicMock(return_value=True)
+        m._DirectMountManager__mount_locked = mount_locked
+        start_watchdog = MagicMock()
+        m._DirectMountManager__start_watchdog = start_watchdog
+        m._DirectMountManager__work_event.clear()
+
+        with (
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)) as run,
+        ):
+            m._DirectMountManager__restart_sshfs(expected_proc=proc)
+
+        # The expected process is no longer the current one: the restart
+        # is abandoned before any kill, unmount or mount.
+        killpg.assert_not_called()
+        run.assert_not_called()
+        mount_locked.assert_not_called()
+        start_watchdog.assert_not_called()
+        self.assertIs(m._DirectMountManager__sshfs_process, fresh)
+        self.assertTrue(m._DirectMountManager__mounted)
+        self.assertFalse(m._DirectMountManager__work_event.is_set())
+
+    def test_restart_refused_when_stopped_or_disabled(self):
+        # The re-check under the lock also refuses a restart while the
+        # manager is stopped or the component invalidated (a teardown may
+        # race the restart): no kill, no unmount, no mount. Both cases
+        # match expected_proc with the current process: guard 1 passes
+        # and the second guard (running / disabled) is what refuses.
+        m = self.manager
+        for running, disabled in ((False, False), (True, True)):
+            with self.subTest(running=running, disabled=disabled):
+                m._DirectMountManager__running = running
+                m._DirectMountManager__disabled = disabled
+                m._DirectMountManager__component_state = ComponentState.READY
+                m._DirectMountManager__mount_mode = MountMode.RW
+                m._DirectMountManager__mounted = True
+                proc = MagicMock()
+                proc.pid = 4242
+                proc.poll.return_value = None
+                m._DirectMountManager__sshfs_process = proc
+                m._DirectMountManager__generate_vchan_script = MagicMock(
+                    return_value=True
+                )
+                mount_locked = MagicMock(return_value=True)
+                m._DirectMountManager__mount_locked = mount_locked
+                start_watchdog = MagicMock()
+                m._DirectMountManager__start_watchdog = start_watchdog
+                m._DirectMountManager__work_event.clear()
+
+                with (
+                    patch.object(dmm.os, "killpg") as killpg,
+                    patch.object(dmm.os, "getpgid", return_value=4242),
+                    patch.object(
+                        dmm.subprocess, "run", return_value=_run_result(0)
+                    ) as run,
+                ):
+                    m._DirectMountManager__restart_sshfs(expected_proc=proc)
+
+                killpg.assert_not_called()
+                run.assert_not_called()
+                mount_locked.assert_not_called()
+                start_watchdog.assert_not_called()
+                self.assertIs(m._DirectMountManager__sshfs_process, proc)
+                self.assertFalse(m._DirectMountManager__work_event.is_set())
 
 
 class TestSshfsOpts(DirectMountManagerBase):
@@ -512,9 +877,6 @@ class TestMount(DirectMountManagerBase):
             patch.object(dmm.subprocess, "Popen", return_value=proc) as popen,
             patch.object(dmm.time, "sleep"),
             patch.object(dmm.os, "makedirs"),
-            patch.object(
-                m, "_DirectMountManager__is_mount_point_busy", return_value=False
-            ),
         ):
             self.assertTrue(m._DirectMountManager__mount())
         self.assertIs(m._DirectMountManager__sshfs_process, proc)
@@ -535,9 +897,6 @@ class TestMount(DirectMountManagerBase):
             patch.object(dmm.subprocess, "Popen", return_value=proc),
             patch.object(dmm.time, "sleep"),
             patch.object(dmm.os, "makedirs"),
-            patch.object(
-                m, "_DirectMountManager__is_mount_point_busy", return_value=False
-            ),
         ):
             self.assertFalse(m._DirectMountManager__mount())
         self.assertIsNone(m._DirectMountManager__sshfs_process)
@@ -548,9 +907,6 @@ class TestMount(DirectMountManagerBase):
         with (
             patch.object(dmm.subprocess, "Popen", side_effect=FileNotFoundError),
             patch.object(dmm.os, "makedirs"),
-            patch.object(
-                m, "_DirectMountManager__is_mount_point_busy", return_value=False
-            ),
         ):
             self.assertFalse(m._DirectMountManager__mount())
         self.assertIsNone(m._DirectMountManager__sshfs_process)
@@ -563,102 +919,49 @@ class TestMount(DirectMountManagerBase):
         self.assertIsNone(m._DirectMountManager__sshfs_process)
 
 
-class TestMountPointGuard(DirectMountManagerBase):
-    """The pre-mount mountpoint check (issue #280): a residual dead
-    mount (a SIGKILLed sshfs that could not be unmounted, issue #279)
-    must not be stacked on."""
+class TestNoMountPointProbe(DirectMountManagerBase):
+    """The mount body no longer probes the mount point.
 
-    def _run(self, side_effects):
-        """Runs __mount_locked with subprocess.run scripted."""
+    The pre-mount ``mountpoint -q`` guard (and the ``__is_mount_point_busy``
+    helper) were removed together with the XenStore identity monitor: the
+    residual-mount cleanup is the responsibility of the single recovery
+    procedure ``__restart_sshfs`` (kill the session group, then one
+    best-effort ``fusermount3 -u``), never of the mount path itself.
+    ``__mount_locked`` therefore goes straight to ``Popen`` and lets sshfs
+    report a conflict if the point is still busy.
+    """
+
+    def _run(self):
+        """Runs __mount_locked with subprocess.run scripted to fail if
+        called (the mount path must not shell out at all)."""
         m = self.manager
         m._DirectMountManager__mount_mode = MountMode.RW
         proc = MagicMock()
         proc.poll.return_value = None
         with (
             patch.object(dmm.subprocess, "Popen", return_value=proc),
-            patch.object(dmm.subprocess, "run", side_effect=side_effects) as run,
+            patch.object(dmm.subprocess, "run") as run,
             patch.object(dmm.time, "sleep"),
             patch.object(dmm.os, "makedirs"),
         ):
             result = m._DirectMountManager__mount_locked()
         return m, result, run
 
-    def test_mountpoint_free_mounts(self):
-        # Not a mount point (mountpoint -q rc 1): the mount proceeds.
-        m, result, run = self._run([_run_result(1)])
+    def test_mount_does_not_shell_out(self):
+        # No mountpoint probe, no fusermount: the mount path only spawns
+        # sshfs (subprocess.Popen) and never calls subprocess.run. The
+        # old guard called ``mountpoint -q`` before Popen; the mount now
+        # proceeds unconditionally and lets sshfs report a conflict.
+        m, result, run = self._run()
         self.assertTrue(result)
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[0].args[0][1], "-q")
-
-    def test_mountpoint_busy_unmounts_and_mounts(self):
-        # A residual mount: unmounted first (fusermount -u succeeds),
-        # then the mount proceeds (mountpoint re-check: free).
-        #
-        # Call sequence:
-        #   1. __mount_locked: __is_mount_point_busy -> mountpoint (rc 0=busy)
-        #   2. __unmount: __is_mount_point_busy -> mountpoint (rc 0=busy)
-        #   3. __unmount: fusermount -u (rc 0=success)
-        #   4. __mount_locked: re-check -> mountpoint (rc 1=free)
-        m, result, run = self._run(
-            [_run_result(0), _run_result(0), _run_result(0), _run_result(1)]
-        )
-        self.assertTrue(result)
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[1].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[2].args[0][0], "fusermount")
-        self.assertEqual(run.call_args_list[2].args[0][1], "-u")
-        self.assertEqual(run.call_args_list[3].args[0][0], "mountpoint")
-
-    def test_mountpoint_still_busy_aborts(self):
-        # The unmount failed (fusermount -u, -uz and umount -l all
-        # fail): the mount is aborted, no sshfs started on top of the
-        # dead mount.
-        #
-        # Call sequence:
-        #   1. __mount_locked: __is_mount_point_busy -> mountpoint (rc 0=busy)
-        #   2. __unmount: __is_mount_point_busy -> mountpoint (rc 0=busy)
-        #   3. __unmount: fusermount -u (rc 1=fail)
-        #   4. __unmount: fusermount -uz (rc 1=fail)
-        #   5. __unmount: umount -l (rc 1=fail)
-        #   6. __mount_locked: re-check -> mountpoint (rc 0=still busy)
-        m, result, run = self._run(
-            [
-                _run_result(0),  # mountpoint: busy
-                _run_result(0),  # mountpoint (in __unmount): busy
-                _run_result(1),  # fusermount -u
-                _run_result(1),  # fusermount -uz
-                _run_result(1),  # umount -l
-                _run_result(0),  # mountpoint re-check: still busy
-            ]
-        )
-        self.assertFalse(result)
-        self.assertIsNone(m._DirectMountManager__sshfs_process)
-        self.assertEqual(run.call_args_list[-1].args[0][0], "mountpoint")
-
-    def test_mountpoint_binary_missing_proceeds(self):
-        # mountpoint unavailable (OSError): treated as "not a mount
-        # point", the mount proceeds.
-        m, result, run = self._run([FileNotFoundError("mountpoint")])
-        self.assertTrue(result)
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-
-    def test_mountpoint_timeout_is_not_busy(self):
-        # L-4: mountpoint times out (SubprocessError): treated as "not a
-        # mount point" (the mount proceeds and sshfs reports the
-        # conflict if there is one).
-        m = self.manager
-        with patch.object(
-            dmm.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired("mountpoint", 5),
-        ):
-            self.assertFalse(m._DirectMountManager__is_mount_point_busy("/media/usb"))
+        run.assert_not_called()
 
 
 class TestUnmount(DirectMountManagerBase):
     """The unmount body: a single SIGKILL of the sshfs session group
     (issue #279: the PID-only kill orphaned the vchan-socket-proxy
-    child) and the FUSE cleanup with the lazy-umount fallback."""
+    child) and a single best-effort ``fusermount3 -u`` for the residual
+    FUSE mount (no lazy-umount fallback chain)."""
 
     def test_with_process_kills_session_group_with_sigkill(self):
         m = self.manager
@@ -673,7 +976,7 @@ class TestUnmount(DirectMountManagerBase):
             patch.object(
                 dmm.subprocess,
                 "run",
-                side_effect=[_run_result(0), _run_result(0)],
+                side_effect=[_run_result(0)],
             ) as run,
         ):
             m._DirectMountManager__unmount_mount()
@@ -684,9 +987,10 @@ class TestUnmount(DirectMountManagerBase):
         proc.kill.assert_not_called()
         self.assertIsNone(m._DirectMountManager__sshfs_process)
         self.assertFalse(m.is_mounted())
-        # The FUSE cleanup still runs (fusermount -u, timeout 10).
-        self.assertEqual(run.call_args_list[1].args[0][0], "fusermount")
-        self.assertEqual(run.call_args_list[1].kwargs.get("timeout"), 10)
+        # The FUSE cleanup runs exactly once (fusermount3 -u, timeout 10).
+        run.assert_called_once_with(
+            ["fusermount3", "-u", Constants.USB_MOUNT_POINT], timeout=10
+        )
 
     def test_process_already_gone_is_ignored(self):
         # Race: the session died between the death detection and the
@@ -710,6 +1014,8 @@ class TestUnmount(DirectMountManagerBase):
         self.assertFalse(m.is_mounted())
 
     def test_without_process(self):
+        # No live sshfs: no kill, but the residual mount is still cleaned
+        # with a single fusermount3 -u.
         m = self.manager
         m._DirectMountManager__mounted = True
         with (
@@ -717,100 +1023,64 @@ class TestUnmount(DirectMountManagerBase):
             patch.object(
                 dmm.subprocess,
                 "run",
-                side_effect=[_run_result(0), _run_result(0)],
+                side_effect=[_run_result(0)],
             ) as run,
         ):
             m._DirectMountManager__unmount_mount()
         killpg.assert_not_called()
         self.assertFalse(m.is_mounted())
-        self.assertEqual(len(run.call_args_list), 2)
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[1].args[0][0], "fusermount")
+        run.assert_called_once_with(
+            ["fusermount3", "-u", Constants.USB_MOUNT_POINT], timeout=10
+        )
 
-    def test_free_mount_point_is_noop(self):
-        # L-1: a natural sshfs exit unmounts itself — the mount point is
-        # already free, and __unmount is a no-op (no fusermount/umount
-        # spawn, no misleading "cannot unmount" warning).
-        m = self.manager
-        with (
-            patch.object(
-                m, "_DirectMountManager__is_mount_point_busy", return_value=False
-            ),
-            patch.object(dmm.subprocess, "run") as run,
-        ):
-            m._DirectMountManager__unmount()
-        run.assert_not_called()
-
-    def test_fusermount_fallback_to_lazy_umount(self):
-        # fusermount -u fails (nonzero exit): the lazy fallbacks run in
-        # order (fusermount -uz, then umount -l) until one succeeds.
-        m = self.manager
-        with patch.object(
-            dmm.subprocess,
-            "run",
-            side_effect=[_run_result(0), _run_result(1), _run_result(0)],
-        ) as run:
-            m._DirectMountManager__unmount()
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[1].args[0][0], "fusermount")
-        self.assertEqual(run.call_args_list[1].args[0][1], "-u")
-        self.assertEqual(run.call_args_list[2].args[0][0], "fusermount")
-        self.assertEqual(run.call_args_list[2].args[0][1], "-uz")
-        self.assertEqual(len(run.call_args_list), 3)
-
-    def test_fusermount_timeout_fallback_to_lazy_umount(self):
-        m = self.manager
-        with patch.object(
-            dmm.subprocess,
-            "run",
-            side_effect=[
-                _run_result(0),
-                subprocess.TimeoutExpired("fusermount", 10),
-                _run_result(0),
-            ],
-        ) as run:
-            m._DirectMountManager__unmount()
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[2].args[0][0], "fusermount")
-        self.assertEqual(run.call_args_list[2].args[0][1], "-uz")
-
-    def test_lazy_fallback_fallback_to_umount_lazy(self):
-        # fusermount -u and fusermount -uz both fail: umount -l is the
-        # last resort.
-        m = self.manager
-        with patch.object(
-            dmm.subprocess,
-            "run",
-            side_effect=[
-                _run_result(0),
-                _run_result(1),
-                _run_result(1),
-                _run_result(0),
-            ],
-        ) as run:
-            m._DirectMountManager__unmount()
-        self.assertEqual(run.call_args_list[0].args[0][0], "mountpoint")
-        self.assertEqual(run.call_args_list[3].args[0][0], "umount")
-        self.assertEqual(run.call_args_list[3].args[0][1], "-l")
-        self.assertEqual(len(run.call_args_list), 4)
-
-    def test_all_unmount_attempts_fail_logs_warning(self):
+    def test_fusermount_failure_is_tolerated_without_retry(self):
+        # Best-effort semantics (issue #279/#280): a failing fusermount3 -u
+        # (rc != 0, e.g. EBUSY) is logged once and never retried — no
+        # lazy-umount fallback chain. The mount attempt that follows will
+        # detect the conflict.
         m = self.manager
         with (
             patch.object(
                 dmm.subprocess,
                 "run",
-                side_effect=[
-                    _run_result(0),
-                    _run_result(1),
-                    subprocess.SubprocessError(1, ["fusermount"]),
-                    subprocess.SubprocessError(1, ["umount"]),
-                ],
+                side_effect=[_run_result(1)],
+            ) as run,
+            patch.object(dmm.Logger, "warning") as warning,
+        ):
+            m._DirectMountManager__unmount()  # must not raise
+        run.assert_called_once()
+        warning.assert_called_once()
+
+    def test_fusermount_timeout_is_tolerated(self):
+        # A timed-out fusermount3 -u is tolerated the same way: logged,
+        # no retry, no raise.
+        m = self.manager
+        with (
+            patch.object(
+                dmm.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("fusermount3", 10),
             ),
             patch.object(dmm.Logger, "warning") as warning,
         ):
             m._DirectMountManager__unmount()  # must not raise
         warning.assert_called_once()
+
+    def test_success_logs_info(self):
+        # A successful fusermount3 -u logs at info level.
+        m = self.manager
+        with (
+            patch.object(
+                dmm.subprocess,
+                "run",
+                side_effect=[_run_result(0)],
+            ),
+            patch.object(dmm.Logger, "info") as info,
+            patch.object(dmm.Logger, "warning") as warning,
+        ):
+            m._DirectMountManager__unmount()
+        info.assert_called_once()
+        warning.assert_not_called()
 
 
 class TestStop(DirectMountManagerBase):
@@ -831,7 +1101,7 @@ class TestStop(DirectMountManagerBase):
             patch.object(
                 dmm.subprocess,
                 "run",
-                side_effect=[_run_result(0), _run_result(0)],
+                side_effect=[_run_result(0)],
             ),
         ):
             m.stop()
@@ -926,792 +1196,6 @@ class TestOnReadyAndQuery(DirectMountManagerBase):
         self.assertEqual(payload, {"domain_name": DOMAIN})
         self.assertFalse(m._DirectMountManager__my_config_event.is_set())
         self.assertTrue(started.wait(timeout=2))
-
-
-####
-# SFTP channel identity monitoring (issue #275)
-#
-MANGLE = "_DirectMountManager"
-
-
-def _wait_until(condition, timeout=2.0):
-    """Polls *condition* (10 ms period) until it is true or the timeout."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.01)
-    return bool(condition())
-
-
-class TestChannelIdentityAction(unittest.TestCase):
-    """channel_identity_action: the pure decision over an identity snapshot.
-
-    The identity captured after a successful mount is
-    (peer domid, ring ref, event channel); the snapshot is the current
-    state of the channel node (the peer domid is the primary
-    discriminator).
-    """
-
-    @staticmethod
-    def _snapshot(domid=7, present=True, ring="ring1", event="evt1", parent=True):
-        return {
-            "domid": domid,
-            "present": present,
-            "ring": ring,
-            "event": event,
-            "parent_present": parent,
-        }
-
-    def test_no_identity_yet_is_same(self):
-        # No reference identity captured yet: the live mount is the
-        # reference, nothing can invalidate it.
-        self.assertEqual(dmm.channel_identity_action(None, self._snapshot()), "same")
-
-    def test_present_unchanged_is_same(self):
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), self._snapshot()), "same"
-        )
-
-    def test_domid_changed_is_kill(self):
-        snapshot = self._snapshot(domid=8)
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
-        )
-
-    def test_ring_changed_is_kill(self):
-        snapshot = self._snapshot(ring="ring2")
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
-        )
-
-    def test_event_changed_is_kill(self):
-        snapshot = self._snapshot(event="evt2")
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
-        )
-
-    def test_absent_same_domid_is_wait(self):
-        # Channel node absent with an unchanged domid: transient (a live
-        # restart of the channel), the mount may keep working.
-        snapshot = self._snapshot(present=False, ring=None, event=None)
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "wait"
-        )
-
-    def test_absent_domid_changed_is_kill(self):
-        snapshot = self._snapshot(domid=8, present=False, ring=None, event=None)
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "kill"
-        )
-
-    def test_absent_unknown_domid_is_wait(self):
-        # Domid cache unreadable (mid-restart): no definitive
-        # discriminator, wait.
-        snapshot = self._snapshot(domid=None, present=False, ring=None, event=None)
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "wait"
-        )
-
-    def test_present_unreadable_domid_is_same(self):
-        # Node present, domid unreadable, ring/event unchanged: same.
-        snapshot = self._snapshot(domid=None)
-        self.assertEqual(
-            dmm.channel_identity_action((7, "ring1", "evt1"), snapshot), "same"
-        )
-
-
-class TestKillSshfsForIdentityChange(DirectMountManagerBase):
-    """The kill path: the whole sshfs session group goes down and the
-    watchdog (blocked on the process) drives the remount."""
-
-    def _armed_manager(self, proc):
-        m = self.manager
-        m._DirectMountManager__running = True
-        m._DirectMountManager__component_state = ComponentState.READY
-        m._DirectMountManager__mount_mode = MountMode.RW
-        m._DirectMountManager__sshfs_process = proc
-        m._DirectMountManager__mounted = True
-        return m
-
-    def test_kills_whole_session_tree(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            pidfile = os.path.join(tmp, "child.pid")
-            proc = subprocess.Popen(
-                ["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"],
-                start_new_session=True,
-            )
-            try:
-                self.assertTrue(_wait_until(lambda: os.path.exists(pidfile)))
-                m = self._armed_manager(proc)
-                with patch.object(dmm.subprocess, "run") as run_mock:
-                    m._DirectMountManager__kill_sshfs_for_identity_change()
-                proc.wait(timeout=10)
-
-                # The grandchild (sleep) is in the same session group: it
-                # must be dead too (os.kill(pid, 0) raises when the pid is
-                # gone; it may still be a zombie until it is reaped).
-                child = int(Path(pidfile).read_text())
-                self.assertTrue(
-                    _wait_until(lambda: _pid_gone(child), timeout=5.0),
-                    "the grandchild process survived the session group kill",
-                )
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-            m = self.manager
-            # The process handle is kept (not set to None) so the
-            # watchdog's double-remount coordination check
-            # (``self.__sshfs_process is not proc``) does not see a
-            # "changed" process and return without remounting.
-            self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-            self.assertFalse(m._DirectMountManager__mounted)
-            self.assertTrue(run_mock.called)
-
-    def test_kill_wakes_watchdog(self):
-        # The kill wakes the watchdog (blocked on proc.wait()): the
-        # watchdog sees the process is still the current one (the handle
-        # is kept, not cleared) and calls __remount. We assert on the
-        # __mount_locked mock (deterministic) rather than on __mounted
-        # (racy: the watchdog may still be in the middle of the remount
-        # when work_event.wait() returns).
-        proc = subprocess.Popen(["sh", "-c", "sleep 30 & wait"], start_new_session=True)
-        try:
-            m = self._armed_manager(proc)
-            work_event = m._DirectMountManager__work_event
-            work_event.clear()
-            # L-3: mock the remount body so the real __remount (triggered
-            # by the watchdog) does not write the vchan-sftp script to
-            # /usr/local/bin on the dev machine. The mocks are installed
-            # BEFORE the watchdog thread starts so they are visible to
-            # the watchdog (a patch started after the thread may race
-            # with the thread's attribute lookup).
-            mount_mock = MagicMock(return_value=True)
-            with (
-                patch.object(dmm.subprocess, "run"),
-                patch.object(
-                    m, "_DirectMountManager__generate_vchan_script", return_value=True
-                ),
-                patch.object(m, "_DirectMountManager__mount_locked", mount_mock),
-            ):
-                m._DirectMountManager__start_watchdog()
-                m._DirectMountManager__kill_sshfs_for_identity_change()
-                self.assertTrue(
-                    work_event.wait(timeout=10),
-                    "the watchdog did not wake after the session group kill",
-                )
-                # The watchdog called __mount_locked (the remount was
-                # attempted).
-                self.assertTrue(mount_mock.called)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-
-    def test_immediate_sigkill_no_escalation(self):
-        # Decisive kill (user constraint): a single SIGKILL to the group,
-        # no SIGTERM → wait → SIGKILL escalation (the processes are
-        # stateless, there is nothing to flush).
-        m = self.manager
-        proc = MagicMock()
-        proc.pid = 4242
-        proc.poll.return_value = None  # alive
-        m._DirectMountManager__sshfs_process = proc
-        m._DirectMountManager__mounted = True
-        with (
-            patch.object(dmm.os, "getpgid", return_value=4242),
-            patch.object(dmm.os, "killpg") as killpg,
-            patch.object(
-                dmm.subprocess,
-                "run",
-                side_effect=[_run_result(0), _run_result(0)],
-            ),
-        ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
-        killpg.assert_called_once_with(4242, signal.SIGKILL)
-        proc.wait.assert_not_called()
-        # The process handle is kept (not set to None) so the watchdog's
-        # double-remount coordination check does not see a "changed"
-        # process and return without remounting.
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-
-    def test_process_already_gone(self):
-        # M-1: proc.poll() is not None (the session is already dead),
-        # so the kill is skipped (no getpgid, no killpg — the PID may
-        # have been reused).
-        m = self.manager
-        proc = MagicMock()
-        proc.pid = 99
-        proc.poll.return_value = -9  # already dead
-        m._DirectMountManager__sshfs_process = proc
-        m._DirectMountManager__mounted = True
-        with (
-            patch.object(dmm.os, "getpgid") as getpgid,
-            patch.object(dmm.os, "killpg") as killpg,
-            patch.object(dmm.subprocess, "run"),
-        ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
-        getpgid.assert_not_called()
-        killpg.assert_not_called()
-        proc.wait.assert_not_called()
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-
-
-def _pid_gone(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False  # exists but is not ours
-    return False
-
-
-class FakeChannelXS:
-    """Per-instance in-memory fake of ``xen.lowlevel.xs`` (mirrors the
-    emulator fake).
-
-    In addition to the emulator's silent ``write`` (no event), it provides
-    ``remove(txn, path)`` (fires the watches of the deleted path or of its
-    ancestors) and ``notify(path, token)`` (test helper: simulates the
-    creation event that ``write`` does not fire).
-    """
-
-    def __init__(self):
-        self.tree = {}
-        self.watches = {}
-        self.events = []
-
-    def transaction_start(self):
-        return 1
-
-    def transaction_end(self, txn, abort=False):
-        return 0
-
-    def read(self, txn, path):
-        val = self.tree.get(path)
-        return None if val is None else val.encode()
-
-    def ls(self, txn, path):
-        prefix = path.rstrip("/") + "/"
-        children = {
-            key[len(prefix) :].split("/", 1)[0]
-            for key in self.tree
-            if key.startswith(prefix)
-        }
-        return sorted(children) or None
-
-    def write(self, txn, path, value):
-        self.tree[path] = value
-
-    def watch(self, path, token):
-        self.watches[(path, token)] = True
-
-    def remove(self, txn, path):
-        prefix = path.rstrip("/")
-        subtree = [k for k in self.tree if k == prefix or k.startswith(prefix + "/")]
-        if not subtree:
-            raise OSError(f"node {path} does not exist")
-        for key in subtree:
-            del self.tree[key]
-        for wpath, token in list(self.watches):
-            wp = wpath.rstrip("/")
-            if wp == prefix or prefix.startswith(wp + "/"):
-                self.events.append((path, token))
-
-    def notify(self, path, token):
-        self.events.append((path, token))
-
-    def read_watch(self):
-        # Block (polling the queue) like the real binding; the reader
-        # thread is a daemon. Uses Event.wait (not time.sleep): a leaked
-        # reader thread must not trip a global time.sleep patch of an
-        # unrelated test running later in the suite.
-        while True:
-            if self.events:
-                return self.events.pop(0)
-            threading.Event().wait(0.01)
-
-
-class ChannelMonitorBase(DirectMountManagerBase):
-    """Base: a mounted manager with a XenStore over an in-memory fake tree
-    (the real XenStore class, issue #275 integration)."""
-
-    SFTP = f"/local/domain/system/vchan/{DOMAIN}/sftp"
-    PARENT = f"/local/domain/system/vchan/{DOMAIN}"
-    TOKEN = "direct-mount-sftp-channel"
-
-    def setUp(self):
-        super().setUp()
-        self.fake = FakeChannelXS()
-        self._xapi_patcher = patch.object(
-            xs_mod, "xapi", MagicMock(xs=MagicMock(return_value=self.fake))
-        )
-        self._xapi_patcher.start()
-        self._system_patcher = patch.object(dmm, "System")
-        self._system_patcher.start()
-        dmm.System.domain_name.return_value = DOMAIN
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        m._DirectMountManager__running = True
-        # Record the identity actions decided by the watch callback.
-        self._actions = []
-        real_action = dmm.channel_identity_action
-
-        def _record(identity, snapshot):
-            action = real_action(identity, snapshot)
-            self._actions.append(action)
-            return action
-
-        self._action_patcher = patch.object(
-            dmm, "channel_identity_action", side_effect=_record
-        )
-        self._action_patcher.start()
-
-    def tearDown(self):
-        self._action_patcher.stop()
-        self._system_patcher.stop()
-        self.manager._DirectMountManager__stop_channel_monitor()
-        self._xapi_patcher.stop()
-        super().tearDown()
-
-    def _seed_channel(self, domid="7", ring="ring1", event="evt1"):
-        """Seeds the domid cache, the vchan parent node and the sftp channel.
-
-        The parent node is seeded with an empty value, as in the real tree:
-        the registration probes its existence with ``read_path(parent)``
-        (M-1: a vanished parent means the class dropped the watch).
-        """
-        self.fake.write(1, self.PARENT, "")
-        self.fake.write(1, "/local/domain/system/domids/sys-usb", domid)
-        self.fake.write(1, f"{self.SFTP}/ring-ref", ring)
-        self.fake.write(1, f"{self.SFTP}/event-channel", event)
-
-    def _monitor_active(self):
-        return self.manager._DirectMountManager__channel_monitor_active
-
-
-class TestWorkerIdentityKill(ChannelMonitorBase):
-    """Worker loop: a pending change request re-reads the channel snapshot
-    on the worker thread (M-1: the flag-only callback does not read
-    XenStore) and kills the session when the identity changed (the
-    watchdog drives the remount)."""
-
-    def test_worker_processes_kill_request(self):
-        m = self.manager
-        self._seed_channel()
-        m._DirectMountManager__xs = dmm.XenStore()
-        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
-        m._DirectMountManager__identity_change_requested = True
-        m._DirectMountManager__work_event.set()
-        # The channel was recreated with a new identity while the request
-        # was pending.
-        self.fake.write(1, "/local/domain/system/domids/sys-usb", "8")
-        self.fake.write(1, f"{self.SFTP}/ring-ref", "ring2")
-        self.fake.write(1, f"{self.SFTP}/event-channel", "evt2")
-        with (
-            patch.object(
-                m,
-                f"{MANGLE}__kill_sshfs_for_identity_change",
-                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
-            ) as kill_mock,
-            patch.object(m, f"{MANGLE}__do_work") as do_work,
-            patch.object(m, f"{MANGLE}__ensure_channel_monitor") as ensure_mock,
-        ):
-            m._DirectMountManager__worker_loop()
-        self.assertEqual(self._actions[-1], "kill")
-        kill_mock.assert_called_once()
-        do_work.assert_not_called()
-        ensure_mock.assert_not_called()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-
-    def test_worker_without_kill_request_does_the_work(self):
-        m = self.manager
-        m._DirectMountManager__running = True
-        m._DirectMountManager__work_event.set()
-        with (
-            patch.object(
-                m,
-                f"{MANGLE}__handle_identity_change",
-            ) as handle_mock,
-            patch.object(m, f"{MANGLE}__do_work") as do_work,
-            patch.object(
-                m,
-                f"{MANGLE}__ensure_channel_monitor",
-                side_effect=lambda: setattr(m, f"{MANGLE}__running", False),
-            ) as ensure_mock,
-        ):
-            m._DirectMountManager__worker_loop()
-        handle_mock.assert_not_called()
-        ensure_mock.assert_called_once()
-        do_work.assert_called_once()
-
-
-class TestChannelMonitorIntegration(ChannelMonitorBase):
-    """Deferred watch registration and the change decisions over the fake
-    tree (deletion, re-creation, parent loss).
-
-    The watch callback is flag-only (M-1): it wakes the worker, which
-    re-reads the channel snapshot on its own XenStore instance and
-    decides with the pure ``channel_identity_action``. The tests drive
-    the worker explicitly (no live worker loop)."""
-
-    def test_deferred_registration_until_node_present(self):
-        # No sftp node yet: the registration is deferred (a watch on a
-        # missing subtree would be dropped by the XenStore class).
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertFalse(self._monitor_active())
-        self.assertFalse(self.fake.watches)
-        self.assertIsNone(self.manager._DirectMountManager__channel_identity)
-
-        # The node appears: the watch is registered and the identity
-        # captured.
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(self._monitor_active())
-        # The sftp node has no value: the watch lands on the parent
-        # directory (it fires when the node is created or deleted).
-        self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
-        self.assertEqual(
-            self.manager._DirectMountManager__channel_identity, (7, "ring1", "evt1")
-        )
-
-    def test_deletion_same_domid_waits(self):
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(_wait_until(self._monitor_active))
-        m = self.manager
-        self._actions.clear()
-
-        # A sys-usb restart tears the channel down: the sftp subtree is
-        # deleted, the domid cache is updated on the next cache refresh.
-        # The flag-only callback only wakes the worker (M-1).
-        self.fake.remove(1, self.SFTP)
-        self.assertTrue(
-            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
-            "the flag-only callback did not wake the worker after the deletion",
-        )
-        # The worker re-reads the snapshot: same domid for now, node
-        # absent → the decision is "wait" (no kill), the mount is kept
-        # alive while the channel is absent.
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
-            m._DirectMountManager__handle_identity_change()
-        self.assertEqual(self._actions[-1], "wait")
-        kill_mock.assert_not_called()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-        self.assertTrue(m._DirectMountManager__mounted)
-
-    def test_recreation_new_identity_kills(self):
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(_wait_until(self._monitor_active))
-        m = self.manager
-        self._actions.clear()
-
-        # sys-usb comes back with a new domid and a new channel: the
-        # captured identity (7, ring1, evt1) no longer matches. The
-        # flag-only callback wakes the worker (M-1); the re-creation
-        # fires the parent watch (the silent write is complemented by
-        # the creation event, as in the emulator).
-        self.fake.write(1, "/local/domain/system/domids/sys-usb", "8")
-        self.fake.write(1, f"{self.SFTP}/ring-ref", "ring2")
-        self.fake.write(1, f"{self.SFTP}/event-channel", "evt2")
-        self.fake.notify(self.SFTP, self.TOKEN)
-        self.assertTrue(
-            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
-            "the flag-only callback did not wake the worker after the re-creation",
-        )
-        # The worker re-reads the snapshot and decides "kill": the sshfs
-        # session group goes down (the watchdog drives the remount).
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
-            m._DirectMountManager__handle_identity_change()
-        self.assertEqual(self._actions[-1], "kill")
-        kill_mock.assert_called_once()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-        self.assertTrue(m._DirectMountManager__work_event.is_set())
-
-    def test_recreation_same_identity_no_kill(self):
-        # A transient event with the same identity (e.g. a watch re-sync
-        # with unchanged data): the flag-only callback wakes the worker,
-        # which re-reads the snapshot and decides "same": no kill.
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(_wait_until(self._monitor_active))
-        m = self.manager
-        self._actions.clear()
-        self.fake.notify(self.SFTP, self.TOKEN)
-        self.assertTrue(
-            _wait_until(lambda: m._DirectMountManager__identity_change_requested)
-        )
-        with patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock:
-            m._DirectMountManager__handle_identity_change()
-        self.assertEqual(self._actions[-1], "same")
-        kill_mock.assert_not_called()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-
-    def test_parent_absent_resets_monitor(self):
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(_wait_until(self._monitor_active))
-        m = self.manager
-        monitor_instance = m._DirectMountManager__xs_monitor
-
-        # The whole per-domain vchan subtree is deleted (the sys-usb
-        # domain goes down): the flag-only callback wakes the worker,
-        # and the worker's next wake discards the monitor instance (the
-        # class may have dropped the watch, M-1) so that a fresh one is
-        # registered when the node comes back.
-        self.fake.remove(1, self.PARENT)
-        self.assertTrue(
-            _wait_until(lambda: m._DirectMountManager__identity_change_requested),
-            "the flag-only callback did not wake the worker after the parent loss",
-        )
-        m._DirectMountManager__ensure_channel_monitor()
-        self.assertFalse(self._monitor_active())
-        self.assertIsNone(m._DirectMountManager__xs_monitor)
-        self.assertFalse(monitor_instance._XenStore__can_run)
-        # The node comes back: the worker registers a fresh instance.
-        self._seed_channel()
-        m._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(self._monitor_active())
-        self.assertIsNot(m._DirectMountManager__xs_monitor, monitor_instance)
-
-    def test_worker_reregisters_after_parent_return(self):
-        # The monitor was reset (parent lost), the node is back: the
-        # worker wake re-registers the watch.
-        self._seed_channel()
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(_wait_until(self._monitor_active))
-        self.manager._DirectMountManager__stop_channel_monitor()
-        self.assertFalse(self._monitor_active())
-        self.manager._DirectMountManager__ensure_channel_monitor()
-        self.assertTrue(self._monitor_active())
-        self.assertIn((self.PARENT, self.TOKEN), self.fake.watches)
-
-
-class TestChannelMonitorEdges(DirectMountManagerBase):
-    """Edge branches of the channel monitoring (the deferred registration
-    and the change decisions themselves are covered by
-    TestChannelMonitorIntegration)."""
-
-    def test_ensure_skips_when_not_mounted(self):
-        m = self.manager
-        m._DirectMountManager__mounted = False
-        m._DirectMountManager__ensure_channel_monitor()
-        self.assertFalse(m._DirectMountManager__channel_monitor_active)
-        self.assertIsNone(m._DirectMountManager__xs)
-        self.assertIsNone(m._DirectMountManager__xs_monitor)
-
-    def test_ensure_survives_xenstore_constructor_failure(self):
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        with patch.object(dmm, "XenStore", side_effect=RuntimeError("no xs")):
-            m._DirectMountManager__ensure_channel_monitor()
-        self.assertFalse(m._DirectMountManager__channel_monitor_active)
-        self.assertIsNone(m._DirectMountManager__xs)
-
-    def test_ensure_survives_xenstore_read_failure(self):
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        m._DirectMountManager__xs = MagicMock(
-            read_children=MagicMock(side_effect=RuntimeError("gone")),
-        )
-        with patch.object(dmm, "System") as system:
-            system.domain_name.return_value = DOMAIN
-            m._DirectMountManager__ensure_channel_monitor()
-        self.assertFalse(m._DirectMountManager__channel_monitor_active)
-
-    def test_callback_is_flag_only(self):
-        # M-1: the watch callback must not read XenStore on the watch
-        # thread — it only flags the worker, which re-reads the snapshot
-        # and decides on its wake.
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock()
-        m._DirectMountManager__work_event.clear()
-        m._DirectMountManager__on_channel_event("some-value")  # must not raise
-        self.assertTrue(m._DirectMountManager__identity_change_requested)
-        self.assertTrue(m._DirectMountManager__work_event.is_set())
-        self.assertEqual(m._DirectMountManager__xs.mock_calls, [])
-
-    def test_callback_safety_net_disables_monitor(self):
-        # m-2: if the callback body fails (it only sets a flag, so this
-        # is a safety net), the monitor is disabled so the worker
-        # re-registers a fresh instance — the reader thread survives.
-        m = self.manager
-        m._DirectMountManager__channel_monitor_active = True
-        m._DirectMountManager__xs_monitor = MagicMock()
-        m._DirectMountManager__work_event = MagicMock()
-        m._DirectMountManager__work_event.set.side_effect = RuntimeError("boom")
-        with patch.object(dmm, "SysLogger") as sys_logger:
-            m._DirectMountManager__on_channel_event(None)  # must not raise
-        self.assertFalse(m._DirectMountManager__channel_monitor_active)
-        sys_logger.return_value.warning.assert_called_once()
-
-    def test_snapshot_without_xenstore_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = None
-        self.assertIsNone(m._DirectMountManager__read_channel_snapshot())
-
-    def test_snapshot_read_failure_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock(
-            read_children=MagicMock(side_effect=RuntimeError("gone")),
-        )
-        with patch.object(dmm, "System") as system:
-            system.domain_name.return_value = DOMAIN
-            self.assertIsNone(m._DirectMountManager__read_channel_snapshot())
-
-    def test_handle_identity_change_ignored_when_not_mounted(self):
-        m = self.manager
-        m._DirectMountManager__mounted = False
-        m._DirectMountManager__identity_change_requested = True
-        m._DirectMountManager__handle_identity_change()  # must not raise
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-
-    def test_handle_identity_change_ignored_without_identity_or_xs(self):
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        m._DirectMountManager__identity_change_requested = True
-        m._DirectMountManager__channel_identity = None
-        m._DirectMountManager__handle_identity_change()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-        m._DirectMountManager__identity_change_requested = True
-        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
-        m._DirectMountManager__xs = None
-        m._DirectMountManager__handle_identity_change()
-        self.assertFalse(m._DirectMountManager__identity_change_requested)
-
-    def test_handle_identity_change_wait_keeps_mount(self):
-        # The node is absent but the domid is unchanged: the pure
-        # decision is "wait" — no kill, the mount is kept.
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
-        m._DirectMountManager__xs = MagicMock(
-            read=MagicMock(return_value="7"),
-            read_children=MagicMock(return_value=[]),
-            read_path=MagicMock(return_value=None),
-        )
-        with (
-            patch.object(dmm, "System") as system,
-            patch.object(m, f"{MANGLE}__kill_sshfs_for_identity_change") as kill_mock,
-        ):
-            system.domain_name.return_value = DOMAIN
-            m._DirectMountManager__handle_identity_change()
-        kill_mock.assert_not_called()
-        self.assertTrue(m._DirectMountManager__mounted)
-
-    def test_peer_domid_invalid_value_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock(
-            read=MagicMock(return_value="not-a-number")
-        )
-        self.assertIsNone(m._DirectMountManager__read_peer_domid())
-
-    def test_peer_domid_absent_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock(read=MagicMock(return_value=None))
-        self.assertIsNone(m._DirectMountManager__read_peer_domid())
-
-    def test_capture_keeps_previous_identity_on_read_failure(self):
-        m = self.manager
-        m._DirectMountManager__channel_identity = (7, "ring1", "evt1")
-        m._DirectMountManager__xs = MagicMock(
-            read_path=MagicMock(side_effect=RuntimeError("gone"))
-        )
-        with patch.object(dmm, "System") as system:
-            system.domain_name.return_value = DOMAIN
-            m._DirectMountManager__capture_channel_identity()
-        self.assertEqual(m._DirectMountManager__channel_identity, (7, "ring1", "evt1"))
-
-    def test_capture_skips_without_full_identity(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock(read_path=MagicMock(return_value=None))
-        with patch.object(dmm, "System") as system:
-            system.domain_name.return_value = DOMAIN
-            m._DirectMountManager__capture_channel_identity()
-        self.assertIsNone(m._DirectMountManager__channel_identity)
-
-    def test_kill_is_a_single_sigkill(self):
-        # Decisive kill: exactly one SIGKILL, no SIGTERM, no bounded
-        # wait (the old escalation path is gone).
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        proc = MagicMock()
-        proc.pid = 1234
-        proc.poll.return_value = None  # alive
-        m._DirectMountManager__sshfs_process = proc
-        with (
-            patch.object(dmm.os, "killpg") as killpg,
-            patch.object(dmm.os, "getpgid", return_value=1234),
-            patch.object(
-                dmm.subprocess,
-                "run",
-                side_effect=[_run_result(0), _run_result(0)],
-            ),
-        ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
-        killpg.assert_called_once_with(1234, signal.SIGKILL)
-        proc.wait.assert_not_called()
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-
-    def test_kill_without_process_still_unmounts(self):
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        m._DirectMountManager__sshfs_process = None
-        with patch.object(dmm.subprocess, "run"):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
-        self.assertIsNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-
-    def test_kill_sigkill_failure_is_swallowed(self):
-        # The kill fails (the group is gone between the getpgid and the
-        # killpg): the error is swallowed and the state is still
-        # cleared.
-        m = self.manager
-        m._DirectMountManager__mounted = True
-        proc = MagicMock()
-        proc.pid = 1234
-        proc.poll.return_value = None  # alive
-        m._DirectMountManager__sshfs_process = proc
-        with (
-            patch.object(dmm.os, "killpg", side_effect=ProcessLookupError),
-            patch.object(dmm.os, "getpgid", return_value=1234),
-            patch.object(
-                dmm.subprocess,
-                "run",
-                side_effect=[_run_result(0), _run_result(0)],
-            ),
-        ):
-            m._DirectMountManager__kill_sshfs_for_identity_change()  # no raise
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-
-    def test_peer_domid_without_xenstore_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = None
-        self.assertIsNone(m._DirectMountManager__read_peer_domid())
-
-    def test_peer_domid_read_failure_is_none(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock(
-            read=MagicMock(side_effect=RuntimeError("gone"))
-        )
-        self.assertIsNone(m._DirectMountManager__read_peer_domid())
-
-    def test_stop_channel_monitor_survives_stop_failure(self):
-        m = self.manager
-        m._DirectMountManager__xs = MagicMock()
-        m._DirectMountManager__xs.stop.side_effect = RuntimeError("gone")
-        m._DirectMountManager__xs_monitor = MagicMock()
-        m._DirectMountManager__stop_channel_monitor()  # must not raise
-        self.assertIsNone(m._DirectMountManager__xs)
-        self.assertIsNone(m._DirectMountManager__xs_monitor)
-        self.assertFalse(m._DirectMountManager__channel_monitor_active)
 
 
 ####
@@ -1859,14 +1343,14 @@ class TestDiskStateDebounce(DirectMountManagerBase):
 
 class TestDiskStateWorker(DirectMountManagerBase):
     """The worker side: the pending events are drained sequentially, in
-    order, one remount per event (only while the mount is live)."""
+    order, one recovery per event (only while the mount is live)."""
 
     def _armed(self, m, mounted=True):
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
         m._DirectMountManager__mount_mode = MountMode.RW
         m._DirectMountManager__mounted = mounted
-        m._DirectMountManager__remount = MagicMock()
+        m._DirectMountManager__restart_sshfs = MagicMock()
         m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
         m._DirectMountManager__mount_locked = MagicMock(return_value=True)
         m._DirectMountManager__start_watchdog = MagicMock()
@@ -1876,28 +1360,28 @@ class TestDiskStateWorker(DirectMountManagerBase):
         for state in states:
             m._DirectMountManager__pending_disk_events.put(state)
 
-    def test_remounts_per_event_sequentially(self):
+    def test_restarts_per_event_sequentially(self):
         m = self._armed(self.manager)
         self._enqueue(m, "connected", "disconnected")
         m._DirectMountManager__do_work()
-        self.assertEqual(m._DirectMountManager__remount.call_count, 2)
+        self.assertEqual(m._DirectMountManager__restart_sshfs.call_count, 2)
         self.assertEqual(self._queue_size(m), 0)
 
     def test_events_preserve_order(self):
         m = self._armed(self.manager)
         self._enqueue(m, "disconnected", "connected")
         m._DirectMountManager__do_work()
-        # The remount is one per event; the queue order is the event
+        # The recovery is one per event; the queue order is the event
         # order (drained FIFO).
-        self.assertEqual(m._DirectMountManager__remount.call_count, 2)
+        self.assertEqual(m._DirectMountManager__restart_sshfs.call_count, 2)
 
     def test_event_without_mount_is_dropped(self):
-        # No live mount: nothing to refresh, the event is dropped and
+        # No live mount: nothing to restart, the event is dropped and
         # the READY branch creates the mount from scratch.
         m = self._armed(self.manager, mounted=False)
         self._enqueue(m, "connected")
         m._DirectMountManager__do_work()
-        m._DirectMountManager__remount.assert_not_called()
+        m._DirectMountManager__restart_sshfs.assert_not_called()
         m._DirectMountManager__mount_locked.assert_called_once()
         self.assertTrue(m._DirectMountManager__mounted)
 
@@ -1912,7 +1396,7 @@ class TestDiskStateWorker(DirectMountManagerBase):
         self._enqueue(m, "connected", "disconnected")
         m._DirectMountManager__do_work()
         unmount.assert_called_once()
-        m._DirectMountManager__remount.assert_not_called()
+        m._DirectMountManager__restart_sshfs.assert_not_called()
         self.assertEqual(self._queue_size(m), 0)
 
     def test_off_without_mount_still_clears_pending_events(self):
@@ -1930,17 +1414,17 @@ class TestDiskStateWorker(DirectMountManagerBase):
 
 
 class TestDiskStateEndToEnd(DirectMountManagerBase):
-    """Notification to remount: the full path (callback → queue → worker
-    → __remount) and the worker/watchdog double-remount coordination."""
+    """Notification to restart: the full path (callback → queue → worker
+    → __restart_sshfs) and the worker/watchdog double-restart coordination."""
 
-    def test_notification_triggers_remount_of_live_mount(self):
+    def test_notification_triggers_restart_of_live_mount(self):
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
         m._DirectMountManager__mount_mode = MountMode.RW
         m._DirectMountManager__mounted = True
-        remount = MagicMock()
-        m._DirectMountManager__remount = remount
+        restart = MagicMock()
+        m._DirectMountManager__restart_sshfs = restart
         m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
         m._DirectMountManager__mount_locked = MagicMock(return_value=True)
         m._DirectMountManager__start_watchdog = MagicMock()
@@ -1950,12 +1434,12 @@ class TestDiskStateEndToEnd(DirectMountManagerBase):
             Topics.DISK_STATE, disk_state_payload("connected")
         )
         m._DirectMountManager__do_work()
-        remount.assert_called_once()
+        restart.assert_called_once()
         self.assertTrue(m._DirectMountManager__mounted)
 
-    def test_notification_then_off_unmounts_without_remount(self):
+    def test_notification_then_off_unmounts_without_restart(self):
         # The DISK_STATE event is pending, then the component goes OFF
-        # before the worker wakes: the unmount wins, no remount.
+        # before the worker wakes: the unmount wins, no restart.
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.OFF
@@ -1964,8 +1448,8 @@ class TestDiskStateEndToEnd(DirectMountManagerBase):
         m._DirectMountManager__sshfs_process = MagicMock()
         unmount = MagicMock(side_effect=lambda: setattr(m, f"{MANGLE}__mounted", False))
         m._DirectMountManager__unmount_mount = unmount
-        remount = MagicMock()
-        m._DirectMountManager__remount = remount
+        restart = MagicMock()
+        m._DirectMountManager__restart_sshfs = restart
         m._DirectMountManager__work_event.clear()
 
         m._DirectMountManager__on_message(
@@ -1973,14 +1457,14 @@ class TestDiskStateEndToEnd(DirectMountManagerBase):
         )
         m._DirectMountManager__do_work()
         unmount.assert_called_once()
-        remount.assert_not_called()
+        restart.assert_not_called()
         self.assertFalse(m._DirectMountManager__mounted)
 
-    def test_worker_remount_supersedes_watchdog_remount(self):
-        # The worker's DISK_STATE remount kills the sshfs process the
+    def test_worker_restart_supersedes_watchdog_restart(self):
+        # The worker's DISK_STATE restart kills the sshfs process the
         # watchdog is blocked on: when the watchdog wakes, the current
         # process is the fresh one (not the one it waited on), so it
-        # must not remount a second time.
+        # must not restart a second time.
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
@@ -1989,24 +1473,24 @@ class TestDiskStateEndToEnd(DirectMountManagerBase):
 
         old_proc = MagicMock()
         m._DirectMountManager__sshfs_process = old_proc
-        # The worker remounts: it replaces the process with a fresh one.
+        # The worker restarts: it replaces the process with a fresh one.
         new_proc = MagicMock()
-        m._DirectMountManager__remount = MagicMock(
+        restart = MagicMock(
             side_effect=lambda: setattr(m, f"{MANGLE}__sshfs_process", new_proc)
         )
+        m._DirectMountManager__restart_sshfs = restart
         m._DirectMountManager__pending_disk_events.put("connected")
         m._DirectMountManager__do_work()
-        m._DirectMountManager__remount.assert_called_once()
+        restart.assert_called_once()
         self.assertIs(m._DirectMountManager__sshfs_process, new_proc)
 
         # The old process dies: the watchdog wakes and sees the fresh
-        # process is the current one — no second remount. The race is
+        # process is the current one — no second restart. The race is
         # simulated by replacing __sshfs_process inside wait()'s
-        # side_effect (the worker's remount swapping the process at the
+        # side_effect (the worker's restart swapping the process at the
         # same moment the old one exits).
-        m._DirectMountManager__remount.reset_mock()
+        restart.reset_mock()
         m._DirectMountManager__sshfs_process = old_proc
-        m._DirectMountManager__unmount = MagicMock()
         m._DirectMountManager__work_event.clear()
 
         def wait_side_effect():
@@ -2015,16 +1499,16 @@ class TestDiskStateEndToEnd(DirectMountManagerBase):
 
         old_proc.wait.side_effect = wait_side_effect
         m._DirectMountManager__watchdog()
-        m._DirectMountManager__remount.assert_not_called()
+        restart.assert_not_called()
 
 
 class TestMountIfNotMountedRace(DirectMountManagerBase):
-    """CRITICAL-1: the worker READY branch and the watchdog __remount
+    """CRITICAL-1: the worker READY branch and the watchdog __restart_sshfs
     must not double-mount. The "check-not-mounted + mount + set
     __mounted" sequence is atomic under the mount lock."""
 
-    def test_worker_sees_watchdog_remount_already_mounted(self):
-        # The watchdog's __remount holds the lock across the
+    def test_worker_sees_watchdog_restart_already_mounted(self):
+        # The watchdog's __restart_sshfs holds the lock across the
         # __mounted=False → mount → __mounted=True window. The worker's
         # READY branch is woken inside that window (via __work_event.set)
         # and calls __mount_if_not_mounted: it must see __mounted=True
@@ -2041,7 +1525,7 @@ class TestMountIfNotMountedRace(DirectMountManagerBase):
         m._DirectMountManager__start_watchdog = MagicMock()
         m._DirectMountManager__work_event.clear()
 
-        # Simulate the watchdog's __remount: it set __mounted=False,
+        # Simulate the watchdog's __restart_sshfs: it set __mounted=False,
         # re-mounted, and set __mounted=True — all under the lock.
         # The worker is now woken and calls __mount_if_not_mounted:
         # __mounted is True, so it must return False without calling
@@ -2114,13 +1598,13 @@ class TestMountIfNotMountedRace(DirectMountManagerBase):
         m._DirectMountManager__start_watchdog.assert_called_once()
 
 
-class TestRemountFailureMidDrain(DirectMountManagerBase):
-    """LOW-2 (2): if __remount fails (mount_locked returns False) while
-    draining __pending_disk_events, __mounted stays False; subsequent
-    queued events are dropped (no live mount to refresh) and the READY
-    branch re-mounts from scratch."""
+class TestRestartFailureMidDrain(DirectMountManagerBase):
+    """LOW-2 (2): if __restart_sshfs fails (mount_locked returns False)
+    while draining __pending_disk_events, __mounted stays False;
+    subsequent queued events are dropped (no live mount to restart) and
+    the READY branch re-mounts from scratch."""
 
-    def test_remount_failure_drops_subsequent_events(self):
+    def test_restart_failure_drops_subsequent_events(self):
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
@@ -2128,30 +1612,36 @@ class TestRemountFailureMidDrain(DirectMountManagerBase):
         m._DirectMountManager__mounted = True
         m._DirectMountManager__sshfs_process = MagicMock()
         m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
-        # The first remount's mount_locked fails: __mounted stays False.
+        # The real __unmount_mount_locked sets __mounted=False; mock it
+        # with the same observable effect (the kill itself is irrelevant
+        # here: the mount attempt is what fails).
+        m._DirectMountManager__unmount_mount_locked = MagicMock(
+            side_effect=lambda: setattr(m, f"{MANGLE}__mounted", False)
+        )
+        # The restart's mount_locked fails: __mounted stays False.
         mount_locked = MagicMock(return_value=False)
         m._DirectMountManager__mount_locked = mount_locked
-        m._DirectMountManager__unmount_mount_locked = MagicMock()
         m._DirectMountManager__start_watchdog = MagicMock()
         m._DirectMountManager__work_event.clear()
 
-        # Two events queued: the first triggers a remount that fails,
+        # Two events queued: the first triggers a restart that fails,
         # the second is dropped (no live mount).
         m._DirectMountManager__pending_disk_events.put("connected")
         m._DirectMountManager__pending_disk_events.put("disconnected")
         m._DirectMountManager__do_work()
 
-        # The first event called __remount (which called mount_locked
-        # once and failed). The second event was dropped (no live mount).
-        # Then the READY branch called __mount_if_not_mounted, which
-        # called mount_locked a second time (also failed).
+        # The first event called __restart_sshfs (which called
+        # mount_locked once and failed). The second event was dropped
+        # (no live mount). Then the READY branch called
+        # __mount_if_not_mounted, which called mount_locked a second time
+        # (also failed).
         self.assertEqual(mount_locked.call_count, 2)
         self.assertFalse(m._DirectMountManager__mounted)
         # The queue is empty (both events consumed).
         self.assertEqual(m._DirectMountManager__pending_disk_events.qsize(), 0)
 
-    def test_remount_failure_then_success_on_next_wake(self):
-        # After a failed remount, the next worker wake (with a fresh
+    def test_restart_failure_then_success_on_next_wake(self):
+        # After a failed restart, the next worker wake (with a fresh
         # mount_locked that succeeds) re-mounts from scratch via the
         # READY branch.
         m = self.manager
@@ -2161,11 +1651,13 @@ class TestRemountFailureMidDrain(DirectMountManagerBase):
         m._DirectMountManager__mounted = True
         m._DirectMountManager__sshfs_process = MagicMock()
         m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
-        m._DirectMountManager__unmount_mount_locked = MagicMock()
+        m._DirectMountManager__unmount_mount_locked = MagicMock(
+            side_effect=lambda: setattr(m, f"{MANGLE}__mounted", False)
+        )
         m._DirectMountManager__start_watchdog = MagicMock()
         m._DirectMountManager__work_event.clear()
 
-        # First wake: remount fails.
+        # First wake: the restart's mount fails.
         m._DirectMountManager__mount_locked = MagicMock(return_value=False)
         m._DirectMountManager__pending_disk_events.put("connected")
         m._DirectMountManager__do_work()
@@ -2178,21 +1670,22 @@ class TestRemountFailureMidDrain(DirectMountManagerBase):
         m._DirectMountManager__start_watchdog.assert_called_once()
 
 
-class TestKillSshfsLockSafety(DirectMountManagerBase):
-    """MEDIUM-1: __kill_sshfs_for_identity_change's state mutations
-    (__sshfs_process, __unmount, __mounted) are atomic under the mount
-    lock, so they cannot interleave with the watchdog's __remount."""
+class TestRestartSshfsLockSafety(DirectMountManagerBase):
+    """MEDIUM-1: __restart_sshfs's state mutations (kill, unmount,
+    __sshfs_process, __mounted) are atomic under the mount lock: the
+    worker's READY branch (__mount_if_not_mounted) and the watchdog
+    cannot interleave a mount with the restart sequence."""
 
-    def test_kill_clears_state_under_lock(self):
-        # The kill method reads __sshfs_process under the lock, performs
-        # the fast SIGKILL, then writes the state under the lock. After
-        # the call, __mounted is False and the process handle is kept
-        # (not set to None) so the watchdog's double-remount coordination
-        # check (``self.__sshfs_process is not proc``) does not see a
-        # "changed" process and return without remounting.
+    def test_restart_holds_mount_lock_across_sequence(self):
+        # The mount lock (a non-reentrant threading.Lock) is held for the
+        # whole sequence (kill + unmount + relaunch): a non-blocking
+        # acquire from inside the sequence must fail, proving that no
+        # other actor (the worker's READY branch, the watchdog) can
+        # interleave a mount with the restart.
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = MountMode.RW
         m._DirectMountManager__mounted = True
         proc = MagicMock()
         proc.pid = 12345
@@ -2200,68 +1693,99 @@ class TestKillSshfsLockSafety(DirectMountManagerBase):
         m._DirectMountManager__sshfs_process = proc
         m._DirectMountManager__unmount = MagicMock()
         m._DirectMountManager__log = lambda *a: None
+        m._DirectMountManager__start_watchdog = MagicMock()
 
-        # Patch os.killpg and proc.wait to avoid real signals.
+        lock = m._DirectMountManager__mount_lock
+        lock_state = []
+
+        def vchan_side_effect():
+            # Mid-sequence: the lock must already be held by the restart.
+            lock_state.append(lock.acquire(blocking=False))
+            return True
+
+        m._DirectMountManager__generate_vchan_script = vchan_side_effect
+        new_proc = MagicMock()
+
+        def mount_locked_side_effect():
+            # Still mid-sequence: the lock must still be held.
+            lock_state.append(lock.acquire(blocking=False))
+            setattr(m, f"{MANGLE}__sshfs_process", new_proc)
+            return True
+
+        m._DirectMountManager__mount_locked = mount_locked_side_effect
+
+        # Patch os.killpg to avoid real signals.
         with patch("os.killpg"), patch("os.getpgid", return_value=12345):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+            m._DirectMountManager__restart_sshfs()
 
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
-        m._DirectMountManager__unmount.assert_called_once()
+        # Two observations mid-sequence, both with the lock held (the
+        # non-blocking acquires returned False).
+        self.assertEqual(lock_state, [False, False])
+        # The sequence completed under the lock: fresh process, mounted,
+        # watchdog started.
+        self.assertIs(m._DirectMountManager__sshfs_process, new_proc)
+        self.assertTrue(m._DirectMountManager__mounted)
+        m._DirectMountManager__start_watchdog.assert_called_once()
 
-    def test_kill_keeps_process_handle_for_watchdog(self):
-        # The process handle is intentionally NOT set to None: the
-        # watchdog (blocked on ``proc.wait()``) uses the check
-        # ``self.__sshfs_process is not proc`` to detect that the worker
-        # already replaced the process (double-remount coordination). If
-        # the kill set it to None, the watchdog would see the process
-        # "changed" and return without remounting; the worker would
-        # still remount on its next periodic wake (~1 s), but keeping
-        # the handle gives an immediate watchdog remount and avoids a
-        # redundant worker attempt.
-        #
-        # NOTE: this test simulates a race that cannot actually occur —
-        # the kill holds ``__mount_lock`` for the whole sequence (kill +
-        # unmount + state), so the watchdog's ``__remount`` cannot
-        # interleave. The real double-remount coordination is covered by
-        # ``TestWatchdog`` and
-        # ``TestDiskStateEndToEnd.test_worker_remount_supersedes_watchdog_remount``.
-        # This test verifies the property that the kill does NOT clear
-        # the process handle (the precondition for the watchdog's
-        # coordination check to work).
+    def test_mount_if_not_mounted_blocks_during_restart(self):
+        # The READY branch's __mount_if_not_mounted cannot mount while the
+        # restart holds the lock: it blocks until the restart completes,
+        # then sees __mounted=True and returns without starting a second
+        # sshfs.
         m = self.manager
         m._DirectMountManager__running = True
         m._DirectMountManager__component_state = ComponentState.READY
-        m._DirectMountManager__mounted = True
-        old_proc = MagicMock()
-        old_proc.pid = 12345
-        old_proc.poll.return_value = None  # alive
-        m._DirectMountManager__sshfs_process = old_proc
+        m._DirectMountManager__mount_mode = MountMode.RW
+        m._DirectMountManager__mounted = False
+        # A MagicMock process whose poll() returns a non-None value: the
+        # kill is skipped (no real signal to send), the rest of the
+        # sequence runs unchanged.
+        m._DirectMountManager__sshfs_process = MagicMock()
         m._DirectMountManager__unmount = MagicMock()
         m._DirectMountManager__log = lambda *a: None
+        m._DirectMountManager__start_watchdog = MagicMock()
+        m._DirectMountManager__mount_locked = MagicMock(return_value=True)
 
-        new_proc = MagicMock()
-        killpg = MagicMock()
-        getpgid = MagicMock(return_value=12345)
+        restart_started = threading.Event()
+        release = threading.Event()
+        result = []
 
-        # Simulate the (impossible) race: during the kill, the watchdog's
-        # __remount replaces __sshfs_process with new_proc and sets
-        # __mounted=True.
-        def killpg_side_effect(*args, **kwargs):
-            m._DirectMountManager__sshfs_process = new_proc
-            m._DirectMountManager__mounted = True
+        def vchan_side_effect():
+            restart_started.set()
+            release.wait(timeout=5)
+            return True
 
-        killpg.side_effect = killpg_side_effect
+        m._DirectMountManager__generate_vchan_script = vchan_side_effect
 
-        with patch("os.killpg", killpg), patch("os.getpgid", getpgid):
-            m._DirectMountManager__kill_sshfs_for_identity_change()
+        def restart_thread():
+            m._DirectMountManager__restart_sshfs()
 
-        # The kill did NOT clear the process handle (it is kept for the
-        # watchdog's coordination). The state is consistent: __mounted
-        # is False (the kill unmounted), and the process handle is
-        # whatever the last writer set (new_proc in this race).
-        self.assertIsNotNone(m._DirectMountManager__sshfs_process)
-        self.assertFalse(m._DirectMountManager__mounted)
+        t = threading.Thread(target=restart_thread, daemon=True)
+        t.start()
+        self.assertTrue(restart_started.wait(timeout=5))
+
+        # The restart is mid-sequence (lock held): the worker's READY
+        # branch would block on __mount_if_not_mounted.
+        done = threading.Event()
+
+        def worker():
+            result.append(m._DirectMountManager__mount_if_not_mounted())
+            done.set()
+
+        w = threading.Thread(target=worker, daemon=True)
+        w.start()
+        # Give the worker time to block on the lock: it must NOT complete
+        # while the restart is mid-sequence.
+        self.assertFalse(done.wait(timeout=0.3))
+
+        release.set()
+        t.join(timeout=5)
+        w.join(timeout=5)
+
+        # The restart completed and mounted; the worker then saw
+        # __mounted=True and did not mount a second time.
+        self.assertEqual(result, [False])
+        m._DirectMountManager__mount_locked.assert_called_once()
 
 
 if __name__ == "__main__":
