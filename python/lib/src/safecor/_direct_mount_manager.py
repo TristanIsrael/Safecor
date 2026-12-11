@@ -444,7 +444,7 @@ class DirectMountManager:
     #
     def __worker_loop(self) -> None:
         while self.__running:
-            self.__work_event.wait(timeout=1.0)
+            self.__work_event.wait(timeout=0.5)
             self.__work_event.clear()
             try:
                 if self.__identity_change_requested:
