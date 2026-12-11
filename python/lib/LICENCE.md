@@ -18,6 +18,6 @@ All rights reserved.
 
 ## Mandatory mentions
 
-Products created with Safecor must mention in the documentation and in the splash screen that is is based on Safecor.
+Products created with Safecor must mention in the documentation and in the splash screen that it is based on Safecor.
 
 A template badge "made with Safecor" is available in the `misc` directory.

@@ -50,6 +50,7 @@ The project documentation lies in `docs/`, organized as short, specialized docum
 | `docs/project-status.md` | The current status of the project |
 | `docs/diagrams/` | The mermaid sources (`*.mmd`) and the render theme |
 | `docs/plans/` | Working plans (not reference documentation) |
+| `docs/testing/` | Generic hardware test sheets (reusable per-feature validation checklists for physical appliances, no regression checks) |
 
 The following documents **must** be read during design, planning and coding:
 - `docs/specifications/features.md` — the list of features and NFR

@@ -1,5 +1,7 @@
 # Safecor - an operating system for security products
 
+![All Rights Reserved](https://img.shields.io/badge/License-All%20Rights%20Reserved-red)
+![All Rights Reserved - No AI Training](https://img.shields.io/badge/AI%20Training-Not%20Authorized-red)
 ![Usage restricted](https://img.shields.io/badge/Usage-Restricted-red)
 ![No redistribution](https://img.shields.io/badge/Redistribution-Disallowed-red)
 ![Contribute](https://img.shields.io/badge/Contributions-Repo-blue)

@@ -2,7 +2,7 @@
 
 > **Scope**: how to test Safecor and its products — the pytest suites, the role of the emulator, the emulatable surface, the operator console, and the quality gates.
 >
-> **Last updated**: 2026-11-20
+> **Last updated**: 2026-12-11
 >
 > **Code**: `python/emulator/` (the `safecor_emulator` package), `python/lib/` (the library tests).
 
@@ -16,6 +16,8 @@
 **Test baselines** (no Python change required by documentation work): the emulator suite passes (a few pre-existing GUI failures are tracked separately); the library suite has a known flaky baseline — compare against it, do not chase single failures.
 
 **Hardware run sheets**: the channels→vchan migration (version 2) is validated on real hardware with run sheets in `docs/plans/test-channels-migration/` (one file per run: environment, checks, findings, resolutions).
+
+**Generic hardware test sheets**: reusable per-feature validation checklists for physical appliances (no regression checks) live in `docs/testing/` — see its [README](../testing/README.md). The global sheet [safecor-features.md](../testing/safecor-features.md) covers the whole function catalogue (one item per catalogue ID, from system information to the destructive shutdown); the per-area sheets in `docs/testing/features/` (storage & disks, repository, system & workflow, energy & settings, component discovery & logging, debugging & input, topology & environment, direct USB mount) cover targeted runs. Each sheet supports two observation modes: an MQTT client over the network (the Dom0 TCP 1883 listener, debug mode only) or the debug serial port only.
 
 ## The role of the emulator
 
