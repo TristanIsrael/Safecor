@@ -7,7 +7,7 @@ Safecor Licence — see python/lib/LICENCE.md
 """
 
 __author__ = "Tristan Israël (tristan.israel@alefbet.net)"
-__version__ = "2.0.2"
+__version__ = "2.0.3"
 
 import logging
 from logging import NullHandler

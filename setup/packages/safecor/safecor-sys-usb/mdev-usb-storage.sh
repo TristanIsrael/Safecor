@@ -95,6 +95,7 @@ kill_sessions() {
         log "refresh: no sftp session to terminate"
         return 0
     fi
+    
     for p in $term_pids; do
         if kill -TERM "$p" 2>/dev/null; then
             log "refresh: SIGTERM $p"
@@ -102,11 +103,11 @@ kill_sessions() {
             log "refresh: SIGTERM $p failed (exited?)"
         fi
     done
+
     sleep 1
-    for d in "$PROC_DIR"/[0-9]*; do
-        [ -r "$d/cmdline" ] || continue
-        p=${d##*/}
-        if is_sandbox_proc "$p" || is_sftp_proc "$p"; then
+
+    for p in $term_pids; do
+        if kill -0 "$p" 2>/dev/null; then
             if kill -KILL "$p" 2>/dev/null; then
                 log "refresh: SIGKILL $p (survived SIGTERM)"
             else
@@ -131,8 +132,7 @@ is_mounted() {
 umount_with_retry() {
     mp=$1
     i=1
-    while [ "$i" -le 3 ]; do
-        kill_sessions
+    while [ "$i" -le 3 ]; do        
         umount "$mp" >> "$LOG_FILENAME" 2>&1
         rc=$?
         if [ "$rc" -eq 0 ]; then
@@ -219,14 +219,17 @@ unmount_disk() {
 }
 
 # --- Branch selection (ordering is normative) ---
-if [ "$ACTION" = "add" ]; then
+if [ "$ACTION" = "add" ]; then    
     mount_disk
+    kill_sessions # We must kill existing sessions after the mount
 elif [ "$ACTION" = "remove" ]; then
+    kill_sessions # We must kill existing sessions before the unmount
     unmount_disk
 elif [ "$ACTION" = "change" ] && [ -n "$FS" ]; then
     # A "change" uevent carrying a filesystem re-mounts the disk (the disk
     # was re-probed, e.g. after a partial unplug).
     mount_disk
+    kill_sessions # We must kill existing sessions after the mount
 fi
 
 # Refresh the SFTP sessions: UNCONDITIONAL, after the branch work.
@@ -249,6 +252,6 @@ fi
 # failed, and the kill applet's presence on the image was never verified.
 # The replacement is the exact, regex-free /proc scan above. Do not
 # "simplify" it back to a process-kill applet.
-kill_sessions
+#kill_sessions
 
 exit 0

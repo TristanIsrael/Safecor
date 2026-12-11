@@ -10,6 +10,12 @@ whole process life and reacts to the bus events instead of polling:
   controller) triggers the mount (``READY``) or the unmount (``OFF``),
 - a watchdog thread blocked on the sshfs process catches its death and
   remounts,
+- the ``DISK_STATE`` notifications (``system/disks/state``, published by
+  sys-usb on every USB disk connect / disconnect) trigger an explicit
+  remount: the vchan close of the killed sftp sessions is not propagated
+  to the DomU, so the sshfs client hangs on a USB unplug instead of
+  exiting, and the watchdog (which only reacts to the sshfs process
+  death) would never remount,
 - a XenStore watch on the SFTP channel node detects a channel identity
   change (sys-usb restart: the channel is deleted and recreated with a
   new domid / ring ref / event channel) and kills the sshfs session so
@@ -29,6 +35,7 @@ Safecor Licence — see python/lib/LICENCE.md
 """
 
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -40,6 +47,7 @@ from . import (
     ComponentsHelper,
     ComponentState,
     Constants,
+    DiskState,
     Logger,
     MountMode,
     MqttFactory,
@@ -61,6 +69,11 @@ MY_CONFIG_QUERY_TIMEOUT = 10  # seconds
 CHANNEL_WATCH_TOKEN = "direct-mount-sftp-channel"
 # Peer domain of the SFTP channel (the SFTP server of sys-usb).
 CHANNEL_PEER = "sys-usb"
+
+# Debounce window (seconds) of the DISK_STATE events per state type: a
+# multi-partition disk publishes one notification per partition, and the
+# remount is one per disk event, not per notification.
+DISK_STATE_DEBOUNCE_WINDOW = 1.0
 
 
 def channel_identity_action(
@@ -134,7 +147,13 @@ class DirectMountManager:
       sys-usb controller) triggers the mount (``READY``) or the unmount
       (``OFF``),
     - a watchdog thread blocked on the sshfs process catches its death
-      and remounts.
+      and remounts,
+    - the ``DISK_STATE`` notifications (``system/disks/state``, published
+      by sys-usb on every USB disk connect / disconnect) trigger an
+      explicit remount of the sshfs session: the vchan close of the
+      killed sftp sessions is not propagated to the DomU, so sshfs hangs
+      on a USB unplug instead of exiting, and the watchdog (which only
+      reacts to the sshfs process death) would never remount.
 
     Product applications should use `System.is_usb_mountpoint_ready()` and
     `System.on_usb_mountpoint_ready(callback)` to check or wait for the
@@ -170,6 +189,19 @@ class DirectMountManager:
         # (stop() is flag-only, see _xenstore.py).
         self.__xs: "XenStore | None" = None
         self.__xs_monitor: "XenStore | None" = None
+
+        # DISK_STATE handling: the per-type debounce (a multi-partition
+        # disk publishes one notification per partition: one remount per
+        # disk event, not per notification) and the thread-safe queue of
+        # the pending disk events, drained sequentially by the worker.
+        self.__last_disk_event_type: str | None = None
+        self.__last_disk_event_time = 0.0
+        self.__pending_disk_events: "queue.Queue[str]" = queue.Queue()
+
+        # Serializes the mount / unmount / remount operations: the worker
+        # (DISK_STATE remounts) and the watchdog (death remounts) run on
+        # separate threads and must not interleave.
+        self.__mount_lock = threading.Lock()
 
         self.__api = Api()
         self.__components = ComponentsHelper()
@@ -246,14 +278,18 @@ class DirectMountManager:
     def __on_ready(self) -> None:
         """Ready callback: one-shot fetch of the current state.
 
-        Subscribes to the two topics of interest and issues the two
+        Subscribes to the topics of interest and issues the two
         one-shot requests allowed at subscribe time (NFR-3): the
         my_config query (the mount mode) and the discover_components
         request (the component states, covers the subscribe-after-publish
-        race).
+        race). The DISK_STATE topic is a broadcast notification (no
+        request): it triggers the explicit remount on USB disk connect /
+        disconnect (the sshfs client hangs on a USB unplug — the vchan
+        close is not propagated — so the watchdog alone never remounts).
         """
         self.__api.subscribe(f"{Topics.MY_CONFIG}/response")
         self.__api.subscribe(f"{Topics.DISCOVER_COMPONENTS}/response")
+        self.__api.subscribe(Topics.DISK_STATE)
         self.__api.discover_components()
         if self.__mount_mode is None and not self.__disabled:
             self.__query_my_config()
@@ -267,6 +303,46 @@ class DirectMountManager:
         if topic == f"{Topics.DISCOVER_COMPONENTS}/response":
             self.__on_components_response(payload)
             return
+
+        if topic == Topics.DISK_STATE:
+            self.__on_disk_state(payload)
+            return
+
+    def __on_disk_state(self, payload: dict) -> None:
+        """DISK_STATE notification: debounces and enqueues the disk event.
+
+        Runs in the MQTT callback thread: state-only (NFR-1) — the remount
+        itself is done by the worker on its wake.
+
+        For physical USB disks only the ``connected`` / ``disconnected``
+        states are published (``mounted`` / ``unmounted`` are
+        archive-file-mount only, ``unknown`` is never a trigger): they are
+        the only ones enqueued. The debounce is per state type with a
+        DISK_STATE_DEBOUNCE_WINDOW window: a multi-partition disk
+        publishes one notification per partition, so the same type
+        repeated within the window collapses to a single remount, while a
+        different type (a connect followed by a disconnect, or vice
+        versa) is never debounced — the events are distinct disk
+        transitions and each gets its own sequential remount.
+        """
+        state = payload.get("state")
+        if state not in (
+            DiskState.CONNECTED.value,
+            DiskState.DISCONNECTED.value,
+        ):
+            return
+
+        now = time.monotonic()
+        if (
+            state == self.__last_disk_event_type
+            and (now - self.__last_disk_event_time) < DISK_STATE_DEBOUNCE_WINDOW
+        ):
+            return
+
+        self.__last_disk_event_type = state
+        self.__last_disk_event_time = now
+        self.__pending_disk_events.put(state)
+        self.__work_event.set()
 
     def __on_my_config_response(self, payload: dict) -> None:
         mode = self.__parse_mount_mode(payload)
@@ -401,19 +477,21 @@ class DirectMountManager:
             if self.__mounted or self.__sshfs_process is not None:
                 self.__log("info", "the direct mount component is OFF, unmounting")
                 self.__unmount_mount()
+            # No mount to refresh while the component is OFF: drop the
+            # pending DISK_STATE events (a disk event while OFF is
+            # meaningless, and the mount is re-created from scratch on
+            # READY).
+            self.__clear_pending_disk_events()
             return
 
-        if (
-            state == ComponentState.READY
-            and self.__mount_mode is not None
-            and not self.__mounted
-        ):
-            self.__log(
-                "info",
-                f"attempting to mount {Constants.USB_MOUNT_POINT} via sshfs",
-            )
-            if self.__generate_vchan_script() and self.__mount():
-                self.__mounted = True
+        # The DISK_STATE events are processed sequentially, in order:
+        # each one remounts the live session (the vchan close of the
+        # killed sftp sessions is not propagated to the DomU, so the
+        # hung sshfs must be killed and restarted explicitly).
+        self.__process_disk_events()
+
+        if state == ComponentState.READY and self.__mount_mode is not None:
+            if self.__mount_if_not_mounted():
                 self.__log(
                     "info",
                     f"{Constants.USB_MOUNT_POINT} mounted "
@@ -421,6 +499,66 @@ class DirectMountManager:
                 )
                 self.__capture_channel_identity()
                 self.__start_watchdog()
+
+    def __clear_pending_disk_events(self) -> None:
+        """Drops the pending DISK_STATE events (the component is OFF:
+        there is no mount to refresh)."""
+        while not self.__pending_disk_events.empty():
+            try:
+                self.__pending_disk_events.get_nowait()
+            except queue.Empty:
+                break
+
+    def __process_disk_events(self) -> None:
+        """Drains the pending DISK_STATE events, sequentially, in order.
+
+        Runs on the worker thread. Each event remounts the live sshfs
+        session (kill + restart: the hung sshfs of a USB unplug does not
+        exit on its own, so the watchdog alone never reacts). An event
+        with no live mount is dropped (nothing to refresh): the mount is
+        created from scratch by the READY branch below.
+        """
+        while not self.__pending_disk_events.empty():
+            try:
+                event = self.__pending_disk_events.get_nowait()
+            except queue.Empty:
+                break
+            if not self.__mounted:
+                continue
+            self.__log(
+                "info",
+                f"disk {event}: remounting {Constants.USB_MOUNT_POINT} "
+                "to refresh the sshfs session",
+            )
+            self.__remount()
+
+    def __mount_if_not_mounted(self) -> bool:
+        """Mounts the USB folder if not already mounted (atomic under the
+        mount lock).
+
+        The "check-not-mounted + mount + set __mounted" sequence must be
+        atomic with respect to the watchdog's __remount: without the lock,
+        the worker could see __mounted == False (the watchdog set it before
+        its re-mount) and start a second sshfs on the already-mounted point
+        (FUSE EBUSY), whose failure path would wipe __sshfs_process and
+        break the watchdog's identity guard.
+
+        Returns True when this call actually mounted (the caller logs,
+        captures the channel identity and starts the watchdog); False when
+        the mount was already in place (the watchdog's remount did it) or
+        the mount failed.
+        """
+        with self.__mount_lock:
+            if self.__mounted:
+                return False
+            self.__log(
+                "info",
+                f"attempting to mount {Constants.USB_MOUNT_POINT} via sshfs",
+            )
+            if self.__generate_vchan_script() and self.__mount_locked():
+                self.__mounted = True
+                return True
+            return False
 
     def __start_watchdog(self) -> None:
         """The watchdog thread: blocked on the sshfs process (an event)."""
@@ -437,18 +575,46 @@ class DirectMountManager:
             return
         if self.__component_state == ComponentState.OFF:
             return
-        # Unmount any residual mount before the remount: sshfs unmounts
-        # itself on a clean exit, but a killed sshfs (an operator
-        # intervention, or any future kill path) leaves the FUSE mount in
-        # place, and the remount would stack on it (issue #280: with no
-        # in-place reconnect, every session loss is a process death that
-        # funnels through this watchdog). Best-effort and fast when the
-        # mount is already gone.
-        self.__unmount()
-        self.__sshfs_process = None
+        # Double-remount coordination: the worker's DISK_STATE remount
+        # (and the identity-change kill) also ends this process. If the
+        # process this watchdog was blocked on is no longer the current
+        # one, the worker already replaced it — do not remount a second
+        # time. Only a death for another reason (a session loss the
+        # worker did not cause) remounts here.
+        if self.__sshfs_process is not proc:
+            return
         self.__log("warning", "the sshfs process terminated, remounting")
-        self.__mounted = False
-        self.__work_event.set()
+        self.__remount()
+
+    def __remount(self) -> None:
+        """Unmounts the current mount and remounts it (the single
+        unmount+mount sequence).
+
+        Runs on the worker thread (the DISK_STATE events) or on the
+        watchdog thread (a sshfs death); the mount lock serializes the
+        two callers.
+
+        Unmount any residual mount before the remount: sshfs unmounts
+        itself on a clean exit, but a killed sshfs (an operator
+        intervention, or any future kill path) leaves the FUSE mount in
+        place, and the remount would stack on it (issue #280: with no
+        in-place reconnect, every session loss is a process death that
+        funnels through this watchdog). Best-effort and fast when the
+        mount is already gone.
+        """
+        with self.__mount_lock:
+            self.__unmount_mount_locked()
+            self.__mounted = False
+            self.__work_event.set()
+            if self.__generate_vchan_script() and self.__mount_locked():
+                self.__mounted = True
+                self.__log(
+                    "info",
+                    f"{Constants.USB_MOUNT_POINT} remounted "
+                    f"(mode={self.__mount_mode.value})",
+                )
+                self.__capture_channel_identity()
+                self.__start_watchdog()
 
     ####
     # SFTP channel identity monitoring (issue #275)
@@ -655,7 +821,14 @@ class DirectMountManager:
         unmounted and cleared: the watchdog (blocked on the sshfs process)
         and/or the next worker wake remount it against the new channel.
         """
-        proc = self.__sshfs_process
+        # The slow process-group kill (SIGTERM, bounded wait, SIGKILL)
+        # runs outside the mount lock: it can block for up to 20 s and
+        # must not stall the watchdog's remount. The state mutations
+        # (process handle, unmount, mounted flag) are atomic under the
+        # lock: they must not interleave with the watchdog's __remount,
+        # which reads/writes the same fields.
+        with self.__mount_lock:
+            proc = self.__sshfs_process
         if proc is not None:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -677,9 +850,10 @@ class DirectMountManager:
                             "the sshfs session group did not die after "
                             "SIGKILL, unmounting anyway",
                         )
-        self.__sshfs_process = None
-        self.__unmount()
-        self.__mounted = False
+        with self.__mount_lock:
+            self.__sshfs_process = None
+            self.__unmount()
+            self.__mounted = False
         self.__log(
             "warning",
             "sshfs session killed after a channel identity change, remounting",
@@ -709,7 +883,26 @@ class DirectMountManager:
     # Mount mechanics
     #
     def __unmount_mount(self) -> None:
-        """Terminates sshfs and unmounts the mount point."""
+        """Terminates sshfs and unmounts the mount point.
+
+        Acquires the mount lock: the worker (the DISK_STATE remounts and
+        the OFF unmount) and the watchdog (the death remounts) must not
+        interleave a mount / unmount operation.
+        """
+        with self.__mount_lock:
+            self.__unmount_mount_locked()
+
+    def __unmount_mount_locked(self) -> None:
+        """The unmount body (the caller holds the mount lock).
+
+        Unmount any residual mount: sshfs unmounts itself on a clean
+        exit, but a killed sshfs (an operator intervention, or any
+        future kill path) leaves the FUSE mount in place, and the
+        remount would stack on it (issue #280: with no in-place
+        reconnect, every session loss is a process death that funnels
+        through the remount paths). Best-effort and fast when the mount
+        is already gone.
+        """
         if self.__sshfs_process is not None:
             try:
                 self.__sshfs_process.terminate()
@@ -773,7 +966,21 @@ class DirectMountManager:
             return False
 
     def __mount(self) -> bool:
-        """Mount the USB folder via sshfs over vchan."""
+        """Mount the USB folder via sshfs over vchan.
+
+        Retained as the locked public entry point for the mount body
+        (used by unit tests; production callers go through
+        __mount_if_not_mounted / __remount).
+
+        Acquires the mount lock: the worker (the DISK_STATE remounts) and
+        the watchdog (the death remounts) must not interleave a mount /
+        unmount operation.
+        """
+        with self.__mount_lock:
+            return self.__mount_locked()
+
+    def __mount_locked(self) -> bool:
+        """The mount body (the caller holds the mount lock)."""
         mount_point = Constants.USB_MOUNT_POINT
         try:
             os.makedirs(mount_point, exist_ok=True)
