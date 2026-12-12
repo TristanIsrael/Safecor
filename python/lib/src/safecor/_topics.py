@@ -24,6 +24,7 @@ class Topics:
     SETTINGS = f"{SYSTEM}/settings"
     GUI = f"{SYSTEM}/gui"
     TOPOLOGY = f"{SYSTEM}/topology"
+    DIRECT_MOUNT = f"{SYSTEM}/direct-mount"
 
     DEBUGGING = f"{SYSTEM}/debugging"
 
@@ -54,6 +55,7 @@ class Topics:
     SYSTEM_INFO = f"{SYSTEM}/info"
     BENCHMARK = f"{MISC}/benchmark"
     SYS_USB_CLEAR_QUEUES = f"{SYS_USB}/clear-queues"
+    DIRECT_MOUNT_STATE = f"{DIRECT_MOUNT}/state"
 
     # Logging
     ERROR = f"{EVENTS}/error"

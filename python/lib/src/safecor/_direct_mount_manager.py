@@ -17,6 +17,12 @@ whole process life and reacts to the bus events instead of polling:
   exiting, and the watchdog (which only reacts to the sshfs process
   death) would never restart it.
 
+Every successful mount (the initial one and each restart) publishes a
+remount event on ``system/direct-mount/state`` with a monotonic generation
+counter: consumers that hold a stale view of the mount point (e.g. a bind
+mount inside an LXC container, established once at container start) detect
+the new generation and refresh it.
+
 All recovery paths (watchdog, DISK_STATE events) funnel through a single
 ``__restart_sshfs()`` procedure: kill the process group, best-effort
 unmount, relaunch sshfs and mount. This ensures the vchan-socket-proxy
@@ -120,6 +126,12 @@ class DirectMountManager:
         # (DISK_STATE remounts) and the watchdog (death remounts) run on
         # separate threads and must not interleave.
         self.__mount_lock = threading.Lock()
+
+        # Monotonic generation of the successful mounts: incremented under
+        # the mount lock on every mount and published on the remount event
+        # (Topics.DIRECT_MOUNT_STATE) so consumers can detect a remount
+        # (e.g. an LXC container whose bind mount of /media/usb went stale).
+        self.__mount_generation = 0
 
         self.__api = Api()
         self.__components = ComponentsHelper()
@@ -461,8 +473,38 @@ class DirectMountManager:
             )
             if self.__generate_vchan_script() and self.__mount_locked():
                 self.__mounted = True
+                self.__publish_remount_event()
                 return True
             return False
+
+    def __publish_remount_event(self) -> None:
+        """Publishes the remount event on ``Topics.DIRECT_MOUNT_STATE``.
+
+        The caller holds the mount lock: the generation increment and the
+        publish are atomic with respect to the other mount paths, so every
+        consumer sees a strictly monotonic generation.
+
+        The publish must never break the mount flow (the mount is already
+        in place): a failure is logged and swallowed.
+
+        Payload::
+
+            {"event": "remounted", "mount_point": "/media/usb",
+             "mode": "ro", "generation": 7}
+        """
+        self.__mount_generation += 1
+        payload = {
+            "event": "remounted",
+            "mount_point": Constants.USB_MOUNT_POINT,
+            "mode": (
+                self.__mount_mode.value if self.__mount_mode is not None else None
+            ),
+            "generation": self.__mount_generation,
+        }
+        try:
+            self.__api.publish(Topics.DIRECT_MOUNT_STATE, payload)
+        except Exception as e:
+            self.__log("warning", f"cannot publish the remount event: {e}")
 
     def __start_watchdog(self) -> None:
         """The watchdog thread: blocked on the sshfs process (an event)."""
@@ -554,6 +596,7 @@ class DirectMountManager:
                     f"{Constants.USB_MOUNT_POINT} remounted "
                     f"(mode={self.__mount_mode.value})",
                 )
+                self.__publish_remount_event()
                 self.__start_watchdog()
 
     ####

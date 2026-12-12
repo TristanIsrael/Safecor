@@ -4,11 +4,12 @@ import random
 import shutil
 import string
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import mock_open, patch
 
-from safecor import Constants, DomainType, System
+from safecor import Constants, DomainType, System, Topics
 
 # Saved because we will mock it later
 real_open = builtins.open
@@ -497,6 +498,143 @@ class TestSystem(unittest.TestCase):
             self.assertEqual(xs.return_value.read_path.call_count, 1)
         # Cleanup
         System._System__current_domid = None
+
+
+class TestUsbRemountWatcher(unittest.TestCase):
+    """The System.on_usb_remount() wrapper over the DIRECT_MOUNT_STATE
+    topic (published by DirectMountManager on every successful mount):
+    callbacks receive the monotonic generation, run in the watcher thread,
+    and their exceptions never crash the MQTT reader."""
+
+    def setUp(self):
+        self._reset_remount_state()
+
+    def tearDown(self):
+        self._reset_remount_state()
+
+    def _reset_remount_state(self):
+        System._System__remount_callbacks = []
+        System._System__remount_generation = 0
+        System._System__remount_client = None
+        System._System__remount_queue = None
+
+    def test_get_usb_mount_generation_initially_zero(self):
+        self.assertEqual(System().get_usb_mount_generation(), 0)
+
+    def test_on_usb_remount_starts_the_listener_once(self):
+        # The MQTT listener is shared: the second registration reuses the
+        # client started by the first one.
+        with patch("safecor.MqttFactory") as factory:
+            System().on_usb_remount(lambda generation: None)
+            System().on_usb_remount(lambda generation: None)
+        factory.create_mqtt_client_domu.assert_called_once_with("system-direct-mount")
+        client = factory.create_mqtt_client_domu.return_value
+        client.subscribe.assert_called_once_with(Topics.DIRECT_MOUNT_STATE)
+        self.assertEqual(len(System._System__remount_callbacks), 2)
+
+    def test_callback_receives_the_generation(self):
+        received = []
+        fired = threading.Event()
+
+        def callback(generation):
+            received.append(generation)
+            fired.set()
+
+        with patch("safecor.MqttFactory"):
+            system = System()
+            system.on_usb_remount(callback)
+            system._System__on_remount_message(
+                Topics.DIRECT_MOUNT_STATE,
+                {
+                    "event": "remounted",
+                    "mount_point": Constants.USB_MOUNT_POINT,
+                    "mode": "ro",
+                    "generation": 3,
+                },
+            )
+        self.assertTrue(fired.wait(timeout=2), "the watcher never fired the callback")
+        self.assertEqual(received, [3])
+        self.assertEqual(System().get_usb_mount_generation(), 3)
+
+    def test_callback_exception_is_isolated(self):
+        # A failing callback is logged and does not stop the watcher: the
+        # next registered callback still runs.
+        received = []
+        fired = threading.Event()
+
+        def failing(generation):
+            raise RuntimeError("boom")
+
+        def ok(generation):
+            received.append(generation)
+            fired.set()
+
+        with (
+            patch("safecor.MqttFactory"),
+            patch("safecor._system.SysLogger") as logger,
+        ):
+            system = System()
+            system.on_usb_remount(failing)
+            system.on_usb_remount(ok)
+            system._System__on_remount_message(
+                Topics.DIRECT_MOUNT_STATE, {"generation": 1}
+            )
+            # Wait for the watcher inside the patch context: the worker
+            # thread is asynchronous, the callback error must be logged
+            # while SysLogger is still patched.
+            self.assertTrue(
+                fired.wait(timeout=2), "the watcher stopped on a callback error"
+            )
+        self.assertEqual(received, [1])
+        logger.return_value.error.assert_called_once()
+
+    def test_other_topics_are_ignored(self):
+        received = []
+        with patch("safecor.MqttFactory"):
+            system = System()
+            system.on_usb_remount(received.append)
+            system._System__on_remount_message(Topics.DISK_STATE, {"generation": 1})
+        self.assertEqual(received, [])
+        self.assertEqual(System().get_usb_mount_generation(), 0)
+
+    def test_payload_without_generation_is_ignored(self):
+        received = []
+        with patch("safecor.MqttFactory"):
+            system = System()
+            system.on_usb_remount(received.append)
+            system._System__on_remount_message(
+                Topics.DIRECT_MOUNT_STATE, {"event": "remounted"}
+            )
+        self.assertEqual(received, [])
+        self.assertEqual(System().get_usb_mount_generation(), 0)
+
+    def test_non_int_generation_is_ignored(self):
+        received = []
+        with patch("safecor.MqttFactory"):
+            system = System()
+            system.on_usb_remount(received.append)
+            # A bool is an int subclass but not a generation; a string is
+            # not an int at all.
+            system._System__on_remount_message(
+                Topics.DIRECT_MOUNT_STATE, {"generation": True}
+            )
+            system._System__on_remount_message(
+                Topics.DIRECT_MOUNT_STATE, {"generation": "3"}
+            )
+        self.assertEqual(received, [])
+        self.assertEqual(System().get_usb_mount_generation(), 0)
+
+    def test_listener_failure_is_tolerated(self):
+        # No broker access (dev machine): the registration must not raise,
+        # the consumer simply never receives the events.
+        with (
+            patch("safecor.MqttFactory") as factory,
+            patch("safecor._system.SysLogger") as logger,
+        ):
+            factory.create_mqtt_client_domu.side_effect = RuntimeError("no broker")
+            System().on_usb_remount(lambda generation: None)  # must not raise
+        logger.return_value.error.assert_called_once()
+        self.assertIsNone(System._System__remount_client)
 
 
 if __name__ == "__main__":

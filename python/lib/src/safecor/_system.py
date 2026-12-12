@@ -12,6 +12,7 @@ Safecor Licence — see python/lib/LICENCE.md
 import json
 import os
 import platform
+import queue
 import subprocess
 import threading
 import time
@@ -29,6 +30,7 @@ from . import (
     Domain,
     DomainType,
     SingletonMeta,
+    SysLogger,
     Topology,
     __version__,
 )
@@ -68,6 +70,16 @@ class System(metaclass=SingletonMeta):
     __current_domid = None
     __mount_watchers = []
     __mount_watcher_thread = None
+    # USB remount event (Topics.DIRECT_MOUNT_STATE, published by
+    # DirectMountManager on every successful mount): the registered
+    # callbacks, the last known generation (0 = never mounted / unknown),
+    # the queue + MQTT client of the shared listener and the lock that
+    # starts it once per process.
+    __remount_callbacks = []
+    __remount_generation = 0
+    __remount_queue = None
+    __remount_client = None
+    __remount_listener_lock = threading.Lock()
 
     def get_screen_width(self) -> int:
         """Returns the system main screen's resolution width
@@ -1030,3 +1042,108 @@ class System(metaclass=SingletonMeta):
                 cb()
             except Exception:
                 pass
+
+    def get_usb_mount_generation(self) -> int:
+        """Return the last known USB mount generation (0 if unknown).
+
+        The generation is the monotonic counter published by
+        DirectMountManager on every successful mount (re)mount of the USB
+        mount point, on the ``Topics.DIRECT_MOUNT_STATE`` topic. It allows
+        consumers holding a stale view of the mount point (e.g. a bind
+        mount inside an LXC container) to detect a remount.
+
+        Returns:
+            The last generation seen on the bus, or 0 if no remount event
+            was ever received (or the mount was never established).
+        """
+        return System.__remount_generation
+
+    def on_usb_remount(self, callback: Callable[[int], None]) -> None:
+        """Register a callback invoked on every remount of the USB mount point.
+
+        Event-driven notification (NFR-3): the callback receives the
+        monotonic generation of the remount published by
+        DirectMountManager on ``Topics.DIRECT_MOUNT_STATE`` after every
+        successful mount. Internally, a shared MQTT listener receives the
+        events and a watcher thread invokes the registered callbacks.
+
+        The callback is invoked in the watcher thread (not the MQTT reader
+        thread), so it must be thread-safe. Exceptions raised by a callback
+        are logged and isolated: they never stop the watcher nor the MQTT
+        reader.
+
+        Args:
+            callback: A callable taking the generation (int), invoked for
+                      every remount event received on the bus.
+        """
+        System.__remount_callbacks.append(callback)
+        self.__start_remount_listener()
+
+    def __start_remount_listener(self) -> None:
+        """Starts the shared DIRECT_MOUNT_STATE listener (once per process).
+
+        Idempotent: subsequent registrations reuse the existing client.
+        A failure to start the listener is logged and swallowed — a
+        consumer without bus access (dev machines) simply never receives
+        the events, and the next registration retries.
+        """
+        with System.__remount_listener_lock:
+            if System.__remount_client is not None:
+                return
+            try:
+                # Lazy imports: MqttFactory and Topics are defined after
+                # System in the package __init__ (import cycle otherwise).
+                from . import MqttFactory, Topics
+
+                if System.__remount_queue is None:
+                    System.__remount_queue = queue.Queue()
+                client = MqttFactory.create_mqtt_client_domu("system-direct-mount")
+                client.add_message_callback(self.__on_remount_message)
+                client.start()
+                client.subscribe(Topics.DIRECT_MOUNT_STATE)
+                System.__remount_client = client
+                threading.Thread(
+                    target=self.__remount_watcher_worker,
+                    name="sys-remount",
+                    daemon=True,
+                ).start()
+            except Exception as e:
+                SysLogger("System").error(
+                    f"cannot start the direct mount remount listener: {e}"
+                )
+
+    def __on_remount_message(self, topic: str, payload: dict) -> None:
+        """MQTT reader callback: records the generation and wakes the watcher.
+
+        Runs on the MQTT reader thread: state-only (NFR-1) — the callbacks
+        are invoked by the watcher thread. The payload is validated
+        defensively: an exception here would kill the reader, so a
+        malformed message is ignored.
+        """
+        # Lazy import: see __start_remount_listener.
+        from . import Topics
+
+        if topic != Topics.DIRECT_MOUNT_STATE:
+            return
+        generation = payload.get("generation")
+        # bool is a subclass of int: an explicit bool is not a generation.
+        if not isinstance(generation, int) or isinstance(generation, bool):
+            return
+        System.__remount_generation = generation
+        System.__remount_queue.put(generation)
+
+    def __remount_watcher_worker(self) -> None:
+        """Watcher thread: invokes the registered remount callbacks.
+
+        Callback exceptions are logged and isolated: a failing callback
+        never stops the watcher, and the MQTT reader is never blocked by
+        a callback.
+        """
+        remount_queue = System.__remount_queue
+        while True:
+            generation = remount_queue.get()
+            for callback in System.__remount_callbacks[:]:
+                try:
+                    callback(generation)
+                except Exception as e:
+                    SysLogger("System").error(f"the usb remount callback failed: {e}")

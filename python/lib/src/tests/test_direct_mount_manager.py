@@ -1788,5 +1788,149 @@ class TestRestartSshfsLockSafety(DirectMountManagerBase):
         m._DirectMountManager__mount_locked.assert_called_once()
 
 
+####
+# Remount event (Topics.DIRECT_MOUNT_STATE): every successful mount
+# publishes a remounted event with a monotonic generation, so consumers
+# holding a stale view of the mount point (e.g. a bind mount inside an
+# LXC container, established once at container start) can detect the
+# remount and refresh it.
+
+
+class TestRemountEvent(DirectMountManagerBase):
+    """The remount event published on Topics.DIRECT_MOUNT_STATE after
+    every successful mount (initial and restart): payload contract,
+    monotonic generation, and the never-break-the-mount guarantee."""
+
+    def _remount_events(self) -> list:
+        """The (topic, payload) pairs published on the remount topic."""
+        return [
+            c.args
+            for c in self.api.publish.call_args_list
+            if c.args[0] == Topics.DIRECT_MOUNT_STATE
+        ]
+
+    def _mount_setup(self, mode: MountMode = MountMode.RO) -> DirectMountManager:
+        m = self.manager
+        m._DirectMountManager__running = True
+        m._DirectMountManager__component_state = ComponentState.READY
+        m._DirectMountManager__mount_mode = mode
+        m._DirectMountManager__generate_vchan_script = MagicMock(return_value=True)
+        m._DirectMountManager__mount_locked = MagicMock(return_value=True)
+        m._DirectMountManager__start_watchdog = MagicMock()
+        return m
+
+    def _armed_restart_setup(self) -> DirectMountManager:
+        """A manager in the "mounted with a live sshfs" state, with the
+        side-effecting primitives patched so the restart sequence is
+        observable (as in TestRestartSshfs)."""
+        m = self._mount_setup(MountMode.RW)
+        m._DirectMountManager__mounted = True
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None  # alive
+        m._DirectMountManager__sshfs_process = proc
+        m._DirectMountManager__work_event.clear()
+        return m
+
+    def _restart(self, m):
+        """Runs __restart_sshfs with os.killpg / subprocess.run scripted."""
+        with (
+            patch.object(dmm.os, "killpg") as killpg,
+            patch.object(dmm.os, "getpgid", return_value=4242),
+            patch.object(dmm.subprocess, "run", return_value=_run_result(0)),
+        ):
+            m._DirectMountManager__restart_sshfs()
+        return killpg
+
+    def test_initial_mount_publishes_remount_event(self):
+        m = self._mount_setup(MountMode.RO)
+        self.assertTrue(m._DirectMountManager__mount_if_not_mounted())
+        events = self._remount_events()
+        self.assertEqual(len(events), 1)
+        _topic, payload = events[0]
+        self.assertEqual(
+            payload,
+            {
+                "event": "remounted",
+                "mount_point": Constants.USB_MOUNT_POINT,
+                "mode": "ro",
+                "generation": 1,
+            },
+        )
+
+    def test_restart_publishes_incremented_generation(self):
+        # Two consecutive successful restarts: the generation is strictly
+        # monotonic (1, then 2) — one event per successful remount.
+        m = self._armed_restart_setup()
+        self._restart(m)
+        self._restart(m)
+        generations = [
+            payload["generation"] for _topic, payload in self._remount_events()
+        ]
+        self.assertEqual(generations, [1, 2])
+        self.assertEqual(m._DirectMountManager__mount_generation, 2)
+
+    def test_no_event_on_mount_failure(self):
+        m = self._mount_setup(MountMode.RO)
+        m._DirectMountManager__mount_locked = MagicMock(return_value=False)
+        self.assertFalse(m._DirectMountManager__mount_if_not_mounted())
+        self.assertEqual(self._remount_events(), [])
+        self.assertEqual(m._DirectMountManager__mount_generation, 0)
+
+    def test_no_event_on_restart_failure(self):
+        m = self._armed_restart_setup()
+        m._DirectMountManager__mount_locked = MagicMock(return_value=False)
+        self._restart(m)
+        self.assertEqual(self._remount_events(), [])
+        self.assertEqual(m._DirectMountManager__mount_generation, 0)
+
+    def test_no_event_when_component_off(self):
+        m = self._mount_setup(MountMode.RO)
+        m._DirectMountManager__component_state = ComponentState.OFF
+        m._DirectMountManager__unmount_mount = MagicMock()
+        m._DirectMountManager__do_work()
+        self.assertEqual(self._remount_events(), [])
+
+    def test_no_event_when_disabled(self):
+        m = self._mount_setup(MountMode.RO)
+        m._DirectMountManager__disabled = True
+        m.stop = MagicMock()
+        m._DirectMountManager__do_work()
+        m.stop.assert_called_once()
+        self.assertEqual(self._remount_events(), [])
+
+    def test_publish_happens_under_mount_lock(self):
+        # The generation increment and the publish are atomic with respect
+        # to the other mount paths: the publish runs with the mount lock
+        # held.
+        m = self._mount_setup(MountMode.RO)
+        held = []
+
+        def publish_side_effect(topic, payload):
+            held.append(m._DirectMountManager__mount_lock.locked())
+
+        self.api.publish.side_effect = publish_side_effect
+        m._DirectMountManager__mount_if_not_mounted()
+        self.assertEqual(held, [True])
+
+    def test_publish_failure_does_not_break_initial_mount(self):
+        # The publish must never break the mount flow: a failing publish
+        # (broker gone) is logged and swallowed, the mount stays in place.
+        m = self._mount_setup(MountMode.RO)
+        self.api.publish.side_effect = RuntimeError("broker gone")
+        self.assertTrue(m._DirectMountManager__mount_if_not_mounted())
+        self.assertTrue(m._DirectMountManager__mounted)
+        # The generation was still incremented (the mount succeeded).
+        self.assertEqual(m._DirectMountManager__mount_generation, 1)
+
+    def test_publish_failure_does_not_break_restart(self):
+        m = self._armed_restart_setup()
+        self.api.publish.side_effect = RuntimeError("broker gone")
+        self._restart(m)
+        self.assertTrue(m._DirectMountManager__mounted)
+        m._DirectMountManager__start_watchdog.assert_called_once()
+        self.assertEqual(m._DirectMountManager__mount_generation, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
