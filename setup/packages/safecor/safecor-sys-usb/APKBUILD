@@ -7,7 +7,7 @@
 # Maintainer: Tristan Israël <tristan.israel@alefbet.net>
 pkgname=safecor-sys-usb
 pkgver=2.0
-pkgrel=3
+pkgrel=4
 pkgdesc="Safecor - USB proxy virtual machine"
 url="https://www.alefbet.net/"
 arch="all"
@@ -30,7 +30,6 @@ options="!check"  # no tests provided
   safecor-sys-usb-controller.py
   create-tty-tunnel.sh
   hardening.sh
-  fuse.conf
   doas-svc-sys-usb-controller.conf
   safecor-dm-channels.py
   "
@@ -53,7 +52,6 @@ package() {
     install -D -m644 "$srcdir"/99-usbserial.rules "$pkgdir"/etc/udev/rules.d/99-usbserial.rules
     install -D -m755 "$srcdir"/safecor-sys-usb-controller.initd "$pkgdir"/etc/init.d/safecor-sys-usb-controller
     install -D -m644 "$srcdir"/safecor-sys-usb-controller.py "$pkgdir"/$BINDIR/safecor-sys-usb-controller.py    
-    install -D -m755 "$srcdir"/fuse.conf "$pkgdir"/etc/fuse.conf
 
     # Security
     install -D -m755 "$srcdir"/hardening.sh "$pkgdir"/usr/lib/safecor/bin/hardening.sh
@@ -77,7 +75,6 @@ e61d8783fb439ec66adf8e70c5b9b59cb1df2590118be80cdc792c70ba2e1fea9afd247ccc1d4c96
 6d8f390c9d8d640ed6a18c9b7fa28638126b29e47c9f9489a9080a59701fb7d0be426570917567b62903dd5812888e38a3c92d399c3869f65bbfc0e72adae67a  safecor-sys-usb-controller.py
 0bab92e8ab1c5b71e0803bf696c810f167a09b4e9a8a59ead2013b066fc4c28753a0d26bc725f53999fa7b69d5aad108583df0b0a5fb1c065749a10e1cfe236d  create-tty-tunnel.sh
 a34c407004e72b2f20b2c720e474e5a3e843554f3dab82c64ce029d56a95a0e5fb4e89e41c4d217e6e85dcd234f48c8341097a79e5fba5373414fcd0b72cbf57  hardening.sh
-ba274975e3c728b600dc828024f14d880183e1ca5a1214f121d20424398c402791bb85ae7eddf1118ed13801b6645bdc96946e666658999a17298e927a4afb21  fuse.conf
 d0d188e2ad39bc95fe4a61f45cebc1db61d8eab5039fc4f751138fa20028a78c09eaf13b95cbd6a7f7c355bb799892c36c26d6a7eb74d045bb9f9e1a674f5c43  doas-svc-sys-usb-controller.conf
 1fd911a35adbd5c4e9291f8f30116d2097f17e039a0f934c3d71ddd10eccf3fd71ea77241de8de4ef642e627d019d9f40748f2d5e812fbae7bb97b845b75cb59  safecor-dm-channels.py
 "

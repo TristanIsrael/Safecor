@@ -816,8 +816,18 @@ class TestSshfsOpts(DirectMountManagerBase):
             "nodev",
             "default_permissions",
             "max_read=131072",
+            # Issue #289: the mount point must be readable by the other
+            # users of the DomU (requires user_allow_other in /etc/fuse.conf).
+            "allow_other",
         ):
             self.assertIn(expected, opts.split(","))
+
+    def test_ro_keeps_allow_other(self):
+        # Issue #289: allow_other must survive the ro combination (the
+        # DomU users lose access to the mount point without it).
+        opts = self._opts(MountMode.RO)
+        self.assertIn("allow_other", opts.split(","))
+        self.assertEqual(opts.split(",")[-1], "ro")
 
     def test_no_reconnect_option(self):
         # Regression guard (issue #280): the in-process reconnect left
@@ -884,6 +894,10 @@ class TestMount(DirectMountManagerBase):
         self.assertEqual(args[0], "sshfs")
         opts = args[args.index("-o") + 1]
         self.assertEqual(opts, m._DirectMountManager__sshfs_opts())
+        # Issue #289: pin the content as well — the equality above only
+        # proves the wiring, it would still pass if allow_other were
+        # dropped from the production opts.
+        self.assertIn("allow_other", opts.split(","))
         self.assertEqual(args[-2], f"none:{Constants.USB_MOUNT_POINT}")
         self.assertEqual(args[-1], Constants.USB_MOUNT_POINT)
 
