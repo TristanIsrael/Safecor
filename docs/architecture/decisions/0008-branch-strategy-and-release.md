@@ -20,7 +20,7 @@ Two problems made the absence blocking:
 1. **Branch model** — `main` is the protected production branch: **never committed directly**, every update arrives by promotion. `version-N` branches are used for major refactorings only (short-lived, e.g. `version-2`). Short-lived `feature/*` and `fix/*` branches carry regular work. Promotion (merge into `main` + tag) is the **single mechanism** to reach `main`.
 2. **Repository mapping** — `main` → root repository; any other branch → edge repository. No purge in either repository; edge therefore aggregates multiple branches.
 3. **pkgrel policy** (summary; full detail in [release.md](../../development/release.md)) — a version bump (pkgver) resets pkgrel to r0 on the source branch; a rebuild of the same pkgver on the same branch bumps pkgrel; **never bump pkgrel on a branch that will not be merged to `main` before the branch's pkgver is superseded** (an unmerged branch's high-pkgrel build would win in edge, since `apk` picks the highest pkgrel regardless of date). Keep feature branches' pkgrel at or below the target branch's last build, or re-publish a higher pkgrel from `main`/the version branch after merging.
-4. **Tagging strategy** — semver tags `vX.Y.Z` on `main` for **every** promotion, including patch/fix releases. The current `main` baseline is tagged before the first promotion (baseline `v1.4.1` for the 1.4.x series; `v2.0.0` for the `version-2` merge).
+4. **Tagging strategy** — semver tags `vX.Y.Z` on `main` for **every** promotion, including patch/fix releases. The current `main` baseline is tagged before the first promotion (baseline `v1.4.2` for the 1.4.x series (`safecor-core` `1.4-r2`); `v2.0.0` for the `version-2` merge).
 
 ## Consequences
 

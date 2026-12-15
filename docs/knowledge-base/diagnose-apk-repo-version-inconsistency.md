@@ -20,3 +20,11 @@ Reusable procedure, demonstrated useful on the `safecor-domu-base` duplicate-ent
 ## Limits observed
 
 - Without a local `apk` binary (e.g. macOS host), the binary content of `.apk` files cannot be extracted; comparison then relies on size, timestamp and git history.
+
+## Verified non-issues (v2.0.0 release, 2026-12-15)
+
+These observations were flagged during repository inspection but are **not defects**:
+
+- **`APKINDEX.tar.gz` `root:root` ownership is correct**: on the published repository, `APKINDEX.tar.gz` being `root:root` is consistent with all `.apk` files also being `root:root` (the docker publish pattern). An earlier suspicion of an ownership defect was a false positive — no repair is needed.
+- **`apk index` "unsatisfiable package names" warning is informational**: during index creation, `apk index` emits warnings like "Total of 98 unsatisfiable package names". This does not indicate a repository defect. The published repository was verified functional: `apk update` accepts it, `apk add --simulate --no-scripts safecor-core=2.0.0-r0` exits 0, HTTP 200 with served sha256 == disk sha256.
+- **Signature model**: `abuild-sign` embeds the signature `.SIGN.RSA.safecor.rsa.pub` inside `APKINDEX.tar.gz` **and** inside each individual `.apk`. There is no separate `.sign` file — this is normal and expected.

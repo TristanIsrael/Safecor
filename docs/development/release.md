@@ -27,6 +27,7 @@
 | Any other branch | Edge repository: `https://alefbet.net/github/safecor/edge` |
 
 - Publication is automated by `.github/workflows/build-all.yml`: the publish action (`.github/actions/publish/action.yml`) rsyncs the `.apk` files, then rebuilds and signs `APKINDEX.tar.gz` via Docker on `alefbet.net:222`.
+- **Push does not build packages**: a push to `main` or any branch only triggers the detect+prepare phase (no `.apk` built or published). Publication requires a manual `workflow_dispatch` run with the per-package `force-*` inputs selected by the maintainer (verified during the v2.0.0 release: push run built nothing; dispatch runs built and published the packages).
 - **No purge**: obsolete `.apk` files are never removed from a repository. The edge repository therefore **aggregates multiple branches**; the root repository serves only `main`.
 - ISO images are published the same way (`https://alefbet.net/github/safecor/iso`, edge: `.../edge/iso`).
 
@@ -68,9 +69,9 @@ Steps:
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-7. **Verify publication**: wait for `build-all.yml` to complete, then:
-   - `APKINDEX.tar.gz` is present and updated in the root repository;
-   - its signature verifies against the repository key;
+7. **Verify publication**: after the `workflow_dispatch` build completes (push alone does not build — see [Repository mapping](#repository-mapping)), verify:
+   - `APKINDEX.tar.gz` is present and updated in the root repository; its `root:root` ownership is correct (consistent with all `.apk` files in the docker publish pattern; an earlier suspicion of an ownership defect was a false positive);
+   - its signature verifies against the repository key (`abuild-sign` embeds the signature `.SIGN.RSA.safecor.rsa.pub` **inside** `APKINDEX.tar.gz` and each individual `.apk` — there is no separate `.sign` file; this is normal and expected);
    - smoke-test on a test appliance: `apk update` picks the promoted version, `apk add` succeeds, the installed version matches the tag.
 8. **Post-release**: update `docs/project-status.md`, `README.md`/`README.fr.md`, GitHub issues and kanban.
 

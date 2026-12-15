@@ -2,7 +2,7 @@
 
 > **Scope**: the build reference and rules — versioning, Alpine packages (APKBUILD), checksums, OpenRC scripts, CI.
 >
-> **Last updated**: 2026-11-20
+> **Last updated**: 2026-12-15
 
 ## Versioning
 
@@ -35,5 +35,5 @@ The package list and the product packaging rules are in [packaging.md](packaging
 
 GitHub Actions:
 
-- `build-all.yml` — builds the packages/images.
+- `build-all.yml` — builds the packages/images. A push triggers detect+prepare only (no `.apk` built); publication requires a manual `workflow_dispatch` with the per-package `force-*` inputs (see [release.md](release.md)).
 - `documentation.yml` — builds the Sphinx docs and deploys them to GitHub Pages (on push to `main`).

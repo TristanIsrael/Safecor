@@ -2,7 +2,7 @@
 
 > **Scope**: how to test Safecor and its products — the pytest suites, the role of the emulator, the emulatable surface, the operator console, and the quality gates.
 >
-> **Last updated**: 2026-12-11
+> **Last updated**: 2026-12-15
 >
 > **Code**: `python/emulator/` (the `safecor_emulator` package), `python/lib/` (the library tests).
 
@@ -15,7 +15,7 @@
 
 **Test baselines** (no Python change required by documentation work): the emulator suite passes (a few pre-existing GUI failures are tracked separately); the library suite has a known flaky baseline — compare against it, do not chase single failures.
 
-**Coverage measurement and known local failures**: `python/lib/.venv` has no `pytest-cov` installed — measure coverage with `coverage run --source=<pkg> -m pytest …` then `coverage report -m`. On a macOS dev host, the `tests/test_system.py` failures and the `test_libvirt_helper.py` collection error are **pre-existing environment artifacts** (verified against an unmodified tree — no product impact): compare against the known baseline, do not chase them.
+**Coverage measurement and known local failures**: `python/lib/.venv` has no `pytest-cov` installed — measure coverage with `coverage run --source=<pkg> -m pytest …` then `coverage report -m`. On a macOS dev host, the following are **pre-existing platform-specific failures** (verified against an unmodified tree — no product impact): 8 `test_system.py` failures (lib), 13 emulator failures, and 1 `test_libvirt_helper.py` collection error. The **promotion gate** compares against the pre-merge baseline (no NEW violations or regressions); it does not require a fully green run on the development host (verified at the v2.0.0 promotion: lib 585 passed/8 failed, emulator 51 passed/13 failed).
 
 **Hardware run sheets**: the channels→vchan migration (version 2) is validated on real hardware with run sheets in `docs/plans/test-channels-migration/` (one file per run: environment, checks, findings, resolutions).
 
