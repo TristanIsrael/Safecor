@@ -149,6 +149,168 @@ permissions:
   - action: shell
     resource: "bash -n *"
     effect: allow
+  # --- Read-only git inspection and safe git operations (non-destructive) ---
+  # commit/push stay ask, reset/rebase/stash/tag stay ask (no rule = ask), rm stays deny.
+  - action: shell
+    resource: "git remote -v *"
+    effect: allow
+  - action: shell
+    resource: "git remote show *"
+    effect: allow
+  - action: shell
+    resource: "git remote get-url *"
+    effect: allow
+  - action: shell
+    resource: "git show *"
+    effect: allow
+  - action: shell
+    resource: "git grep *"
+    effect: allow
+  - action: shell
+    resource: "git ls-tree *"
+    effect: allow
+  - action: shell
+    resource: "git cat-file *"
+    effect: allow
+  - action: shell
+    resource: "git blame *"
+    effect: allow
+  - action: shell
+    resource: "git worktree add *"
+    effect: allow
+  - action: shell
+    resource: "git worktree list *"
+    effect: allow
+  # --- Read-only text utilities for output analysis ---
+  # (awk, sed, cut, wc already allowed above)
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "sort *"
+    effect: allow
+  - action: shell
+    resource: "uniq *"
+    effect: allow
+  - action: shell
+    resource: "diff *"
+    effect: allow
+  - action: shell
+    resource: "tr *"
+    effect: allow
+  # --- Test and lint runners (non-destructive, even in composite pipelines) ---
+  # Wildcard patterns match the whole command string, so cd/pipe wrappers pass.
+  - action: shell
+    resource: "*pytest*"
+    effect: allow
+  - action: shell
+    resource: "*ruff*"
+    effect: allow
+  - action: shell
+    resource: "*coverage*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse *"
+    effect: allow
+  - action: shell
+    resource: "git describe *"
+    effect: allow
+  - action: shell
+    resource: "git fetch *"
+    effect: allow
+  - action: shell
+    resource: "git pull *"
+    effect: allow
+  - action: shell
+    resource: "git merge-tree *"
+    effect: allow
+  - action: shell
+    resource: "git merge *"
+    effect: allow
+  - action: shell
+    resource: "git checkout *"
+    effect: allow
+  - action: shell
+    resource: "git switch *"
+    effect: allow
+  - action: shell
+    resource: "git add *"
+    effect: allow
+  # --- GitHub CLI: read-only inspection and issue management (non-destructive) ---
+  # gh api is allowed for GET but denied for mutating methods; gh pr merge/close,
+  # gh release, gh repo create etc. stay ask (no rule = ask).
+  - action: shell
+    resource: "gh auth status *"
+    effect: allow
+  - action: shell
+    resource: "gh repo view *"
+    effect: allow
+  - action: shell
+    resource: "gh label list *"
+    effect: allow
+  - action: shell
+    resource: "gh issue list *"
+    effect: allow
+  - action: shell
+    resource: "gh issue view *"
+    effect: allow
+  - action: shell
+    resource: "gh issue create *"
+    effect: allow
+  - action: shell
+    resource: "gh issue edit *"
+    effect: allow
+  - action: shell
+    resource: "gh issue comment *"
+    effect: allow
+  - action: shell
+    resource: "gh project list *"
+    effect: allow
+  - action: shell
+    resource: "gh project item-add *"
+    effect: allow
+  - action: shell
+    resource: "gh run list *"
+    effect: allow
+  - action: shell
+    resource: "gh run view *"
+    effect: allow
+  - action: shell
+    resource: "gh pr list *"
+    effect: allow
+  - action: shell
+    resource: "gh pr view *"
+    effect: allow
+  - action: shell
+    resource: "gh api *"
+    effect: allow
+  - action: shell
+    resource: "gh api *-X POST*"
+    effect: deny
+  - action: shell
+    resource: "gh api *-X PUT*"
+    effect: deny
+  - action: shell
+    resource: "gh api *-X PATCH*"
+    effect: deny
+  - action: shell
+    resource: "gh api *-X DELETE*"
+    effect: deny
+  - action: shell
+    resource: "gh api *--method POST*"
+    effect: deny
+  - action: shell
+    resource: "gh api *--method PUT*"
+    effect: deny
+  - action: shell
+    resource: "gh api *--method PATCH*"
+    effect: deny
+  - action: shell
+    resource: "gh api *--method DELETE*"
+    effect: deny
   # --- Sub-agents: no nesting ---
   - action: subagent
     resource: "*"
