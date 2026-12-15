@@ -68,7 +68,7 @@ https://alefbet.net/github/safecor
 
 ### Dépôt edge
 
-Le dépôt edge contient les paquets de développement construits depuis la branche `version-2`. Utilisez-le pour tester les futures fonctionnalités avant leur intégration dans le canal stable.
+Le dépôt edge contient les paquets de développement construits depuis les branches de développement (toutes les branches sauf `main`). Utilisez-le pour tester les futures fonctionnalités avant leur intégration dans le canal stable.
 
 Ajoutez la ligne suivante dans `/etc/apk/repositories` :
 ```

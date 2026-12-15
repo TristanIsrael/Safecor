@@ -70,7 +70,7 @@ https://alefbet.net/github/safecor
 
 ### Edge repository
 
-The edge repository contains development packages built from the `version-2` branch. Use it to test upcoming features before they reach the stable channel.
+The edge repository contains development packages built from development branches (all branches except `main`). Use it to test upcoming features before they reach the stable channel.
 
 Add the following in `/etc/apk/repositories`:
 ```

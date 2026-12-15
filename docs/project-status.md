@@ -2,11 +2,11 @@
 
 > **Scope**: the current status of the Safecor project — the active version, the work in progress, and the known platform gaps. Updated at milestones, not per commit.
 >
-> **Last updated**: 2026-12-02
+> **Last updated**: 2026-12-15
 
 ## Active version
 
-The development branch is **`version-2`** (Safecor v2, packages 2.0-r0). The main lines of v2 are:
+**Safecor v2.0.0** is the production release: the `version-2` development branch was promoted to `main` on 2026-12-15 (promotion tag `v2.0.0`; the previous production state is tagged `v1.4.2`), and the v2 packages (2.0-r0 core, 2.0-r4 lib, 2.0-r3 sys-usb, 2.0-r2 domu-base) are published in the stable repository. The release procedure (branches, tags, pkgrel rules, ISO archiving) is documented in [development/release.md](development/release.md) and ADR [0008](architecture/decisions/0008-branch-strategy-and-release.md). The main lines of v2 are:
 
 1. **The migration of all domain-to-Dom0 channels to PV channels (vchan)** (issue #256) — the serial channels of v1 (`channel = [...]` in the xl configs, kernel frontend `/dev/hvc1`) are replaced by PV channels created at runtime by the `vchan-socket-proxy` servers, plus a local MQTT broker per DomU (see [architecture/overview.md](architecture/overview.md) and the ADRs in [architecture/decisions/](architecture/decisions/README.md)).
 2. **The direct USB mount** — a DomU with `direct_mount` in its topology mounts `/media/usb` from `sys-usb` over a vchan SFTP channel (per-session bwrap sandboxes), synchronized by the `safecor_direct_mount` component (see [architecture/components/direct-usb-mount.md](architecture/components/direct-usb-mount.md)).
@@ -37,7 +37,7 @@ Validated on real hardware with run sheets: `docs/plans/test-channels-migration/
 
 | Issue | Subject | State |
 |-------|---------|-------|
-| #263 | Update the project documentation and the Safecor Wiki for the v2 architecture | In progress — audit done 2026-11-24, the work is tracked in [plans/v2-documentation-update.md](../plans/v2-documentation-update.md) (project docs + the Wiki, including the missing `Migration-v1-v2` page) |
+| #263 | Update the project documentation and the Safecor Wiki for the v2 architecture | In progress — audit done 2026-11-24, the work is tracked in [plans/v2-documentation-update.md](../plans/v2-documentation-update.md); the Wiki v2 pages (including the `Migration-v1-v2` page) were promoted from the wiki `version-2` branch to the production wiki on 2026-12-15 |
 | #267 | Refactor the project documentation structure for AI coding agents | In progress — the `docs/` tree is in place (architecture, components, ADRs, specs, dev guides, plans) |
 | #223–#227 | Wiki page corrections (Python-api obsolete, Safecor-core outdated, Packages outdated, Topology key names, Capabilities placeholders) | Open — the offline copies in `docs/` already use the code-authoritative content; the Wiki pages themselves must be fixed (covered by #263) |
 
@@ -48,6 +48,9 @@ Validated on real hardware with run sheets: `docs/plans/test-channels-migration/
 | #265 | Remove libvirt from Dom0 (design rule #10) | Backlog — see [architecture/decisions/0005-remove-libvirt-from-dom0.md](architecture/decisions/0005-remove-libvirt-from-dom0.md). Note: the libvirt is still required by the Dom0 in v2; the domain restart works without it (shell script) |
 | #257 | Port the unmerged 1.4 features (branch `feature-212`) to version-2 | Open — the inventory is in [plans/unmerged-1.4-features.md](../plans/unmerged-1.4-features.md) |
 | #252 | Write integration tests for Safecor Core (shell scripts, init.d, configs) | Open |
+| #284 | CI: version ISO filenames to prevent in-place overwrite on publish | Backlog — the versionless ISO files are archived in `archived/iso/` before each promotion (manual step of the release procedure) until the CI generates versioned names |
+| #286 | technical-debt: clean up pre-existing ruff violations (293 check errors, 13 files to reformat) | Backlog — recorded at the v2.0.0 promotion gate (E501 ×153, BLE001 ×35, PLW1510 ×18, F821 ×6 prioritized); the promotion introduced no new violations |
+| #287 | technical-debt: raise library coverage from 77% to the 85% push gate | Backlog — 77% (3680/837 statements) at the promotion, ≈ +285 statements to cover; main lever: `_sys_usb_controller.py` (308 misses, 59%) |
 
 ### Library / emulator
 
