@@ -4,8 +4,8 @@
 # Contributor:
 # Maintainer: Tristan Isra..l <tristan.israel@alefbet.net>
 pkgname=safecor-lib
-pkgver=2.0
-pkgrel=4
+pkgver=2.1
+pkgrel=0
 pkgdesc="Safecor - Python library"
 url="https://www.alefbet.net/"
 arch="all"

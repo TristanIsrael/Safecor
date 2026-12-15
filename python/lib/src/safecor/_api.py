@@ -278,7 +278,7 @@ class Api(metaclass=SingletonMeta):
 
         return None
 
-    def publish(self, topic: str, payload: dict):
+    def publish(self, topic: str, payload: dict, retain: bool = False):
         """
         Publish a message on the MQTT broker.
 
@@ -287,8 +287,11 @@ class Api(metaclass=SingletonMeta):
         Args:
             topic(str): The topic to publish to.
             payload(dict): The message formatted in `JSON`.
+            retain(bool): If True, the broker stores the message as the
+                retained message for the topic and delivers it to every
+                current and future subscriber. Defaults to False.
         """
-        self.__mqtt_client.publish(topic, payload)
+        self.__mqtt_client.publish(topic, payload, retain=retain)
 
     ####
     # Fonctions de journalisation
@@ -529,6 +532,16 @@ class Api(metaclass=SingletonMeta):
 
         The payload should be created using the fonction :func:`ResponseFactory.create_response_component_state`.
 
+        Each component is published twice:
+
+        - the full list is published on :attr:`Topics.DISCOVER_COMPONENTS`
+          ``/response`` (legacy request/response discovery),
+        - each component state is additionally published as a retained
+          message on its dedicated topic
+          :func:`Topics.component_state_topic`
+          (``system/components/<component_id_lower>/state``), so consumers
+          subscribing later receive the latest state immediately.
+
         The format of a component state structure is the following::
 
             {
@@ -546,6 +559,25 @@ class Api(metaclass=SingletonMeta):
         """
         payload = {"components": components}
         self.__mqtt_client.publish(f"{Topics.DISCOVER_COMPONENTS}/response", payload)
+
+        # Migration: also publish each component state on its dedicated
+        # retained topic so that consumers subscribing later still receive
+        # the latest state immediately. Kept alongside the legacy
+        # DISCOVER_COMPONENTS/response publish during the migration window.
+        for component in components:
+            component_id = component.get("id")
+            if component_id:
+                self.__mqtt_client.publish(
+                    Topics.component_state_topic(component_id),
+                    component,
+                    retain=True,
+                )
+            else:
+                Logger().warn(
+                    "publish_components: skipping retained state publish, "
+                    "component entry without 'id'",
+                    "Api",
+                )
 
     def request_energy_state(self) -> None:
         """

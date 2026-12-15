@@ -176,7 +176,14 @@ class TestMqttClient(unittest.TestCase):
         self.client.mqtt_client = mock.MagicMock()
         self.client.publish("some/topic", {"a": 1})
         self.client.mqtt_client.publish.assert_called_with(
-            topic="some/topic", payload='{"a": 1}'
+            topic="some/topic", payload='{"a": 1}', retain=False
+        )
+
+    def test_publish_retained(self):
+        self.client.mqtt_client = mock.MagicMock()
+        self.client.publish("some/topic", {"a": 1}, retain=True)
+        self.client.mqtt_client.publish.assert_called_with(
+            topic="some/topic", payload='{"a": 1}', retain=True
         )
 
     def test_subscribe(self):

@@ -555,8 +555,10 @@ class TestDirectMountComponentState(unittest.TestCase):
         self.assertEqual(self.controller._SysUsbController__sftp_channels, [])
 
     def _published_states(self) -> dict:
-        self.assertEqual(self.mqtt_client.publish.call_count, 1)
-        topic, payload = self.mqtt_client.publish.call_args.args
+        # Migration double-publish: one legacy response plus one retained
+        # message per component (three components).
+        self.assertEqual(self.mqtt_client.publish.call_count, 4)
+        topic, payload = self.mqtt_client.publish.call_args_list[0].args
         self.assertEqual(topic, f"{Topics.DISCOVER_COMPONENTS}/response")
         return {comp["id"]: comp["state"] for comp in payload["components"]}
 
@@ -581,6 +583,45 @@ class TestDirectMountComponentState(unittest.TestCase):
         )
         self.assertEqual(
             self._published_states()[Constants.SAFECOR_DIRECT_MOUNT], "ready"
+        )
+
+    def test_publish_component_states_double_publishes_retained(self):
+        """Migration: each component state is also published as a retained
+        message on its dedicated topic."""
+        self.controller._SysUsbController__publish_component_states()
+        retained = {}
+        for call in self.mqtt_client.publish.call_args_list[1:]:
+            topic, payload = call.args
+            retained[topic] = (payload, call.kwargs.get("retain"))
+        self.assertEqual(
+            set(retained),
+            {
+                f"system/components/{Constants.SAFECOR_DISK_CONTROLLER}/state",
+                f"system/components/{Constants.SAFECOR_INPUT_CONTROLLER}/state",
+                f"system/components/{Constants.SAFECOR_DIRECT_MOUNT}/state",
+            },
+        )
+        for payload, retain in retained.values():
+            self.assertTrue(retain)
+            self.assertIn("id", payload)
+
+    def test_shutdown_direct_mount_publishes_off_retained(self):
+        """The OFF state is published on the retained topics too (stale-state
+        mitigation: a consumer subscribing after the shutdown must not see a
+        stale READY)."""
+        with mock.patch.object(
+            SysUsbController, "_SysUsbController__stop_direct_mount_channels"
+        ):
+            self.controller._SysUsbController__shutdown_direct_mount()
+        states = self._published_states()
+        self.assertEqual(states[Constants.SAFECOR_DIRECT_MOUNT], "off")
+        retained = {
+            call.args[0]: call.args[1]["state"]
+            for call in self.mqtt_client.publish.call_args_list[1:]
+        }
+        self.assertEqual(
+            retained[f"system/components/{Constants.SAFECOR_DIRECT_MOUNT}/state"],
+            "off",
         )
 
 

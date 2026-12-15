@@ -99,7 +99,11 @@ class TestApi(unittest.TestCase):
 
     def test_publish(self):
         self.api.publish("some/topic", {"a": 1})
-        self.mqtt.publish.assert_called_once_with("some/topic", {"a": 1})
+        self.mqtt.publish.assert_called_once_with("some/topic", {"a": 1}, retain=False)
+
+    def test_publish_retain(self):
+        self.api.publish("some/topic", {"a": 1}, retain=True)
+        self.mqtt.publish.assert_called_once_with("some/topic", {"a": 1}, retain=True)
 
     # --- logging passthrough ---------------------------------------------
 
@@ -195,9 +199,27 @@ class TestApi(unittest.TestCase):
         )
 
     def test_publish_components(self):
+        # Migration double-publish: the legacy response plus one retained
+        # message per component on its dedicated topic.
         self.api.publish_components([{"id": "x"}])
+        self.mqtt.publish.assert_has_calls(
+            [
+                mock.call(
+                    f"{Topics.DISCOVER_COMPONENTS}/response",
+                    {"components": [{"id": "x"}]},
+                ),
+                mock.call("system/components/x/state", {"id": "x"}, retain=True),
+            ]
+        )
+        self.assertEqual(self.mqtt.publish.call_count, 2)
+
+    def test_publish_components_skips_entry_without_id(self):
+        # An entry without an id cannot own a retained slot: the legacy
+        # publish still happens, but no retained publish is issued.
+        self.api.publish_components([{"label": "no id"}])
         self.mqtt.publish.assert_called_once_with(
-            f"{Topics.DISCOVER_COMPONENTS}/response", {"components": [{"id": "x"}]}
+            f"{Topics.DISCOVER_COMPONENTS}/response",
+            {"components": [{"label": "no id"}]},
         )
 
     def test_request_energy_state(self):

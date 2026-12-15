@@ -25,6 +25,7 @@ class Topics:
     GUI = f"{SYSTEM}/gui"
     TOPOLOGY = f"{SYSTEM}/topology"
     DIRECT_MOUNT = f"{SYSTEM}/direct-mount"
+    COMPONENTS = f"{SYSTEM}/components"
 
     DEBUGGING = f"{SYSTEM}/debugging"
 
@@ -81,3 +82,23 @@ class Topics:
 
     # Topology
     MY_CONFIG = f"{TOPOLOGY}/my_config"
+
+    @staticmethod
+    def component_state_topic(component_id: str) -> str:
+        """Return the retained per-component state topic for a component id.
+
+        The topic segment is the component id lowercased, e.g. ``"ClamAV"``
+        maps to ``"system/components/clamav/state"``. Each component owns
+        one retained slot holding its latest state payload, so consumers
+        subscribed to this topic receive the current state immediately on
+        subscription, even if the component published before the consumer
+        started.
+
+        Args:
+            component_id(str): The component identifier as used in the
+                ``"id"`` field of component state payloads.
+
+        Returns:
+            str: The retained state topic for the given component id.
+        """
+        return f"{Topics.COMPONENTS}/{component_id.lower()}/state"

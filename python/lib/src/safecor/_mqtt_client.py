@@ -217,17 +217,20 @@ class MqttClient:
         for topic in self.__subscriptions:
             self.unsubscribe(topic)
 
-    def publish(self, topic: str, payload: dict):
+    def publish(self, topic: str, payload: dict, retain: bool = False):
         """Publishes a payload on a topic. The payload is serialized as JSON.
 
         Args:
             topic(str): The topic to publish to.
             payload(dict): The payload to publish.
+            retain(bool): If True, the broker stores the message as the
+                retained message for the topic and delivers it to every
+                current and future subscriber. Defaults to False.
         """
         data = json.dumps(payload, ensure_ascii=True)
         # print(data)
         # print(len(data))
-        self.mqtt_client.publish(topic=topic, payload=data)
+        self.mqtt_client.publish(topic=topic, payload=data, retain=retain)
 
     def __get_transport_type(self) -> Literal["tcp", "unix"]:
         if self.connection_type == ConnectionType.TCP_DEBUG:

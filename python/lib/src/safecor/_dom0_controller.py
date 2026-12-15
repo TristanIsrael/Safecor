@@ -378,6 +378,14 @@ class Dom0Controller:
 
         self.mqtt_client.publish(f"{Topics.DISCOVER_COMPONENTS}/response", payload)
 
+        # Migration: also publish the component state on its dedicated
+        # retained topic so consumers subscribing later receive it
+        # immediately. Kept alongside the legacy response publish during
+        # the migration window.
+        self.mqtt_client.publish(
+            Topics.component_state_topic(comp["id"]), comp, retain=True
+        )
+
     def __handle_repository_path(self):
         payload = ResponseFactory.create_response_repository_path(
             Constants.DOMU_REPOSITORY_PATH

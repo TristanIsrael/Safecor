@@ -1131,6 +1131,17 @@ class SysUsbController:
 
         try:
             self.mqtt_client.publish(f"{Topics.DISCOVER_COMPONENTS}/response", payload)
+            # Migration: also publish each component state on its dedicated
+            # retained topic so consumers subscribing later (e.g. the direct
+            # mount manager) receive the latest state immediately. Kept
+            # alongside the legacy response publish during the migration
+            # window.
+            for component in (comp1, comp2, comp3):
+                self.mqtt_client.publish(
+                    Topics.component_state_topic(component["id"]),
+                    component,
+                    retain=True,
+                )
         except Exception as e:
             Logger().error(f"Could not publish the component states: {e}")
 
