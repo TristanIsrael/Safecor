@@ -64,7 +64,10 @@ enabled.
 
 Hosted by `SysUsbController` (which already hosts `safecor_disk_controller`
 and `safecor_input_controller` — a controller may host several components).
-Published on `system/discover/components/response` alongside the other two.
+Published on `system/discover/components/response` alongside the other two —
+and, since issue #288, also on its dedicated retained topic
+`system/components/safecor_direct_mount/state` (double-publish during the
+migration window).
 
 | State | Set when | Publish |
 |---|---|---|
@@ -168,10 +171,12 @@ poll).
      thread), the process **stays alive**; when the `safecor_direct_mount`
      component becomes `READY` (Dom0 is therefore up), **one** event-triggered
      one-shot re-query is issued (bounded — not a retry loop).
-2. **Subscribe** to `system/discover/components/response` + **one-shot**
-   `discover_components` request in the ready callback (covers the
-   subscribe-after-publish race both ways, without polling, without
-   retained messages).
+2. **Subscribe** to the retained state topic
+   `system/components/safecor_direct_mount/state` (+ the legacy
+   `system/discover/components/response` during the migration window) +
+   **one-shot** `discover_components` request in the ready callback: the
+   retained delivery covers the subscribe-after-publish race directly, the
+   one-shot request covers the other way — without polling.
 3. **Event-driven mount**: the `ComponentsHelper` state of
    `safecor_direct_mount` is updated on every notification; when it is
    `READY` and the mode is known and the mount is not active ⇒ the worker
@@ -264,9 +269,10 @@ whole (no per-file sha512).
 
 ## 8. Risks / edge cases
 
-- **Subscribe-after-publish race (DomU)**: covered by the subscribe +
-  one-shot `discover_components` request (both orders of boot are handled,
-  no polling, no retained message).
+- **Subscribe-after-publish race (DomU)**: covered by the retained state
+  topic subscription (retained delivery gives the last-known state
+  immediately on subscribe) + the one-shot `discover_components` request
+  (both orders of boot are handled, no polling).
 - **`my_config` one-shot failure (both sides)**: logged as `warning`; the
   DomU stays alive and re-queries **once** when the component is `READY`;
   sys-usb keeps the component `STARTING` (visible in the diagnostics). No
