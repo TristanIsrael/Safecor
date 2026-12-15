@@ -77,6 +77,7 @@ The graphical design of Safecor (colors, font) is described in the page [Graphic
 ## Build
 
 - Versioning rule (scheme `MAJOR.MINOR.PATCH`, e.g. `2.2.0`): a bug fix bumps the last digit (patch) only; a new feature bumps the second digit (minor) and resets the last digit to 0; the first digit (major) is bumped only by the product maintainer.
+- Git tags follow the `safecor-core` APKBUILD version (abuild scheme): tag `vX.Y.Z` where `X.Y` is the `pkgver` and `Z` the `pkgrel` (e.g. `pkgver=2.0` + `pkgrel=0` → `v2.0.0`).
 - When the components versions are modified, the Alpine Linux packages must be updated to reflect the components versions.
 - Recalculate the `sha512` APKBUILD checksums for every modified/packaged file.
 - When creating an `openrc` `.initd` file, do not write python code inside the script: write a python file instead and call it from the `initd` script.

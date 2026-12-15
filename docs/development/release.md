@@ -55,7 +55,7 @@ Steps:
 
 1. **Reconcile** the source branch with `main`: merge `origin/main` into the source branch, resolve conflicts, re-run the gates.
 2. **Bump versions consistently**: `python/lib/pyproject.toml` + `safecor/__init__.py` (`__version__`), and the APKBUILD `pkgver`/`pkgrel`, per the versioning rules in [building.md](building.md) (bug fix = patch bump; new feature = minor bump + patch reset; major only by the product maintainer).
-3. **Baseline tag**: ensure the current `main` head has its tag (e.g. `v1.4.1`) before promotion if it lacks one.
+3. **Baseline tag**: ensure the current `main` head has its tag (e.g. `v1.4.2`, from `safecor-core` `1.4-r2`) before promotion if it lacks one.
 4. **Archive the current ISOs**: before pushing the promotion, copy the current ISO files from the root repository `iso/` folder into `archived/iso/` (e.g. via ssh to alefbet.net). ISO filenames carry no version (fixed names like `safecor-<profile>-x86_64.iso`), so any rebuilt ISO published from `main` overwrites the previous one in place; archive before the push to preserve the previous series. The `.apk` files are **not** archived: the superseded series stays in the root standard repository (no purge; `apk` picks the highest pkgrel).
 5. **Promote**: merge the source branch into `main` with `--ff-only` semantics (fast-forward only; if not possible, reconcile first), then push `main`:
    ```console
@@ -63,7 +63,7 @@ Steps:
    git merge --ff-only <source-branch>
    git push origin main
    ```
-6. **Tag** `vX.Y.Z` on the promoted `main` head and push the tag. A tag is created for **every** promotion, including patch/fix releases:
+6. **Tag** `vX.Y.Z` on the promoted `main` head and push the tag. The tag version comes from the `safecor-core` APKBUILD (abuild scheme): `X.Y` is the `pkgver` and `Z` the `pkgrel` (e.g. `pkgver=2.0` + `pkgrel=0` → `v2.0.0`). A tag is created for **every** promotion, including patch/fix releases:
    ```console
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
