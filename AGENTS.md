@@ -45,7 +45,7 @@ The project documentation lies in `docs/`, organized as short, specialized docum
 |---|---|
 | `docs/architecture/` | The architecture: `overview.md`, `configuration-management.md`, `design-rules.md`, `components/` (one file per component), `decisions/` (the ADR registry) |
 | `docs/specifications/` | `features.md` (function catalogue + NFR), `topology.md`, `python-api.md` |
-| `docs/development/` | `building.md`, `coding-rules.md`, `testing.md` (emulator + operator console), `protocol.md` (the MQTT contract), `packaging.md` |
+| `docs/development/` | `building.md`, `coding-rules.md`, `testing.md` (emulator + operator console), `protocol.md` (the MQTT contract), `packaging.md`, `release.md` (production release process: branches, promotion, tags, repository publication) |
 | `docs/security/security-model.md` | The security design policy |
 | `docs/project-status.md` | The current status of the project |
 | `docs/diagrams/` | The mermaid sources (`*.mmd`) and the render theme |

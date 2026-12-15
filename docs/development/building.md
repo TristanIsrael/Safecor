@@ -16,6 +16,8 @@ Scheme `MAJOR.MINOR.PATCH` (e.g. `2.2.0`):
 
 When the components versions are modified, the Alpine Linux packages must be updated to reflect the components versions.
 
+For the full production release procedure (branches, promotion, tags, repository publication), see [release.md](release.md).
+
 ## Alpine packages (APKBUILD)
 
 - The package definitions live in `setup/packages/safecor/<package>/` (one folder per package, an `APKBUILD` and the package resources).
