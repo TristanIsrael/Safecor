@@ -185,3 +185,7 @@ class ResponseFactory:
             "default_language": topology.default_language,
             "pci_blacklist": topology.pci.blacklist,
         }
+
+    @staticmethod
+    def create_response_repository_path(path: str) -> dict:
+        return {"path": path}

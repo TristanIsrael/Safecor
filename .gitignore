@@ -151,5 +151,10 @@ bin/*.*
 /setup/packages/safecor/safecor-sys-usb/src
 /setup/packages/safecor/safecor-syslog/src
 
+# Local Xen/QEMU test artifacts (incubator nested-xen-macos.sh)
+setup/packages/safecor/safecor-core/incubator/xen-test.qcow2
+setup/packages/safecor/safecor-core/incubator/xen-uefi-vars.fd
+/setup/packages/safecor/safecor-core/incubator/bin.nosync
+
 # Rendered diagram previews (the images live in the Safecor Wiki)
 docs/diagrams/preview/
