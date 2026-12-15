@@ -27,8 +27,8 @@ Two problems made the absence blocking:
 - **Fast-forward-only promotion**: `main` is merged with `--ff-only` semantics; if not possible, the source branch is reconciled with `main` first (merge `origin/main` in, re-run the gates).
 - **No direct commits on `main`**: `main` is protected; changes arrive only by promotion, which keeps the root repository aligned with tagged, gated states.
 - **Edge aggregation accepted without purge**: edge lists several entries per package; the pkgrel policy makes unmerged-branch builds inert (their pkgrel never exceeds the merged branch's) instead of letting them win.
-- **`archived/` folder for rollback**: the superseded `.apk` series in the root repository, and the superseded ISO files (`archived/iso/`), are copied into an `archived/` subfolder (kept for rollback, not indexed). ISOs have fixed, versionless filenames, so they are archived before each promotion push to avoid the in-place overwrite by rsync. Tags on `main` allow rebuilding any previous state via `workflow_dispatch`.
-- The December 2026 incident is **closed by this policy**: no purge performed; the 1.4-rX series is kept in the root repository and archived in `archived/`.
+- **`archived/iso/` for ISO rollback**: the superseded ISO files are copied into `archived/iso/` (kept for rollback, not indexed). ISOs have fixed, versionless filenames, so they are archived before each promotion push to avoid the in-place overwrite by rsync. The `.apk` series is **not** archived: superseded `.apk` files stay in the root standard repository (no purge; `apk` picks the highest pkgrel). Tags on `main` allow rebuilding any previous state via `workflow_dispatch`.
+- The December 2026 incident is **closed by this policy**: no purge performed; the 1.4-rX series is kept in the root standard repository.
 
 ## References
 

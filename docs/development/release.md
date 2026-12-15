@@ -56,7 +56,7 @@ Steps:
 1. **Reconcile** the source branch with `main`: merge `origin/main` into the source branch, resolve conflicts, re-run the gates.
 2. **Bump versions consistently**: `python/lib/pyproject.toml` + `safecor/__init__.py` (`__version__`), and the APKBUILD `pkgver`/`pkgrel`, per the versioning rules in [building.md](building.md) (bug fix = patch bump; new feature = minor bump + patch reset; major only by the product maintainer).
 3. **Baseline tag**: ensure the current `main` head has its tag (e.g. `v1.4.1`) before promotion if it lacks one.
-4. **Archive the current ISOs**: before pushing the promotion, copy the current ISO files from the root repository `iso/` folder into `archived/iso/` (e.g. via ssh to alefbet.net). ISO filenames carry no version (fixed names like `safecor-<profile>-x86_64.iso`), so any rebuilt ISO published from `main` overwrites the previous one in place; archive before the push to preserve the previous series. The `.apk` archiving (step 8) may happen after the push.
+4. **Archive the current ISOs**: before pushing the promotion, copy the current ISO files from the root repository `iso/` folder into `archived/iso/` (e.g. via ssh to alefbet.net). ISO filenames carry no version (fixed names like `safecor-<profile>-x86_64.iso`), so any rebuilt ISO published from `main` overwrites the previous one in place; archive before the push to preserve the previous series. The `.apk` files are **not** archived: the superseded series stays in the root standard repository (no purge; `apk` picks the highest pkgrel).
 5. **Promote**: merge the source branch into `main` with `--ff-only` semantics (fast-forward only; if not possible, reconcile first), then push `main`:
    ```console
    git checkout main
@@ -72,13 +72,12 @@ Steps:
    - `APKINDEX.tar.gz` is present and updated in the root repository;
    - its signature verifies against the repository key;
    - smoke-test on a test appliance: `apk update` picks the promoted version, `apk add` succeeds, the installed version matches the tag.
-8. **Archive the previous `.apk` series**: copy the superseded `.apk` series in the root repository into an `archived/` subfolder (kept for rollback, not indexed). Unlike the ISOs, the `.apk` files carry a version, so this may happen after the promotion push.
-9. **Post-release**: update `docs/project-status.md`, `README.md`/`README.fr.md`, GitHub issues and kanban.
+8. **Post-release**: update `docs/project-status.md`, `README.md`/`README.fr.md`, GitHub issues and kanban.
 
 ## Rollback
 
-- The root repository keeps the previous series: the superseded `.apk` files are copied into `archived/`, and the superseded ISO files into `archived/iso/` (not indexed, kept for rollback).
-- Rollback options: re-publish the previous packages, or point the appliances at the archived series.
+- The root repository keeps the previous series: the superseded `.apk` files stay in the standard repository (no purge, no archiving), and the superseded ISO files are archived in `archived/iso/` (not indexed, kept for rollback).
+- Rollback options: reinstall the previous `.apk` series still present in the repository, rebuild it from the previous tag via `workflow_dispatch`, or point the appliances at the archived ISO series.
 - Tags on `main` allow rebuilding any previous state via `workflow_dispatch`.
 
 ## References
