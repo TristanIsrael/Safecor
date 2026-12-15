@@ -566,16 +566,33 @@ class Api(metaclass=SingletonMeta):
         # DISCOVER_COMPONENTS/response publish during the migration window.
         for component in components:
             component_id = component.get("id")
-            if component_id:
-                self.__mqtt_client.publish(
-                    Topics.component_state_topic(component_id),
-                    component,
-                    retain=True,
-                )
-            else:
+            if not component_id:
                 Logger().warn(
                     "publish_components: skipping retained state publish, "
                     "component entry without 'id'",
+                    "Api",
+                )
+                continue
+            try:
+                topic = Topics.component_state_topic(component_id)
+            except ValueError as e:
+                # Invalid id: a programming error, warn and skip this
+                # component (same defensive behavior as the missing-id case
+                # above) instead of aborting the whole publish.
+                Logger().warn(
+                    "publish_components: skipping retained state publish, "
+                    f"invalid component id: {e}",
+                    "Api",
+                )
+                continue
+            try:
+                self.__mqtt_client.publish(topic, component, retain=True)
+            except Exception as e:
+                # Error isolation: a broker drop on one component must not
+                # abort the publish of the remaining ones.
+                Logger().warn(
+                    "publish_components: could not publish the retained "
+                    f"state of component '{component_id}': {e}",
                     "Api",
                 )
 

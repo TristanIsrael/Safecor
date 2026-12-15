@@ -336,8 +336,11 @@ class Emulator:
         both channels: the legacy ``DISCOVER_COMPONENTS/response`` and the
         retained per-component topics ``system/components/<id>/state``. Both
         channels are collected and the entries are deduplicated by component
-        id (a later arrival overwrites an earlier one, so the retained state
-        — always the latest — wins). Each entry is
+        id (a later arrival overwrites an earlier one). Retained deliveries
+        received at subscribe time are ignored (collection on the retained
+        channel starts only once the request has been published), so the
+        retained channel contributes the states published after the request
+        while the legacy channel covers the initial fetch. Each entry is
         ``{"name": <label>, "state": <state>}``.
         Returns an empty list when the emulator is not running.
         """
@@ -374,15 +377,19 @@ class Emulator:
             connected.set()
 
         def on_message(topic, msg_payload):
-            if topic == f"{Topics.DISCOVER_COMPONENTS}/response":
-                if isinstance(msg_payload, dict):
-                    collect(msg_payload.get("components", []))
-            elif topic.startswith(f"{Topics.COMPONENTS}/"):
-                # The retained messages delivered on subscription can be
-                # stale (leftovers of a previous run): only collect the
-                # retained channel once the request has been published.
-                if request_sent.is_set() and isinstance(msg_payload, dict):
-                    collect([msg_payload])
+            if topic == f"{Topics.DISCOVER_COMPONENTS}/response" and isinstance(
+                msg_payload, dict
+            ):
+                collect(msg_payload.get("components", []))
+            # The retained messages delivered on subscription can be
+            # stale (leftovers of a previous run): only collect the
+            # retained channel once the request has been published.
+            elif (
+                topic.startswith(f"{Topics.COMPONENTS}/")
+                and request_sent.is_set()
+                and isinstance(msg_payload, dict)
+            ):
+                collect([msg_payload])
 
         client.on_connected = on_connected
         client.on_message = on_message

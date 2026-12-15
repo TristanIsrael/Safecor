@@ -61,7 +61,24 @@ start() {
 stop() {
     ebegin "Stopping Safecor sys-usb controller"
 
-    kill -9 $(cat /var/run/$name.pid)
+    # Graceful stop first: the controller registers a SIGTERM handler that
+    # calls stop(), which publishes the components OFF state on their
+    # retained topics (so consumers never see a stale READY after a restart)
+    # and stops the direct-mount SFTP channels. Bounded wait (5 s), then
+    # SIGKILL as a last resort so the service always stops.
+    pid=$(cat /var/run/$name.pid 2>/dev/null)
 
-    eend $?
+    start-stop-daemon --stop --quiet --pidfile /var/run/$name.pid --signal TERM
+
+    waited=0
+    while [ $waited -lt 5 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid"
+    fi
+
+    eend 0
 }

@@ -222,6 +222,34 @@ class TestApi(unittest.TestCase):
             {"components": [{"label": "no id"}]},
         )
 
+    def test_publish_components_skips_invalid_id(self):
+        # An id that cannot be a topic segment (programming error) is
+        # skipped with a warning; the other components are still published.
+        self.api.publish_components([{"id": "bad/id"}, {"id": "ok"}])
+        self.mqtt.publish.assert_has_calls(
+            [
+                mock.call(
+                    f"{Topics.DISCOVER_COMPONENTS}/response",
+                    {"components": [{"id": "bad/id"}, {"id": "ok"}]},
+                ),
+                mock.call("system/components/ok/state", {"id": "ok"}, retain=True),
+            ]
+        )
+        self.assertEqual(self.mqtt.publish.call_count, 2)
+        self.assertTrue(_api.Logger.return_value.warn.called)
+
+    def test_publish_components_retained_loop_is_error_isolated(self):
+        # A failing retained publish (e.g. broker drop) must not abort the
+        # publish of the remaining components.
+        self.mqtt.publish.side_effect = [
+            None,  # legacy response
+            OSError("broker down"),  # first retained publish fails
+            None,  # second retained publish succeeds
+        ]
+        self.api.publish_components([{"id": "a"}, {"id": "b"}])
+        self.assertEqual(self.mqtt.publish.call_count, 3)
+        self.assertTrue(_api.Logger.return_value.warn.called)
+
     def test_request_energy_state(self):
         self.api.request_energy_state()
         self.mqtt.publish.assert_called_once_with(f"{Topics.ENERGY_STATE}/request", {})

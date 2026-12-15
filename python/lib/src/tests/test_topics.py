@@ -42,6 +42,29 @@ class TestComponentStateTopic(unittest.TestCase):
             Topics.component_state_topic("ClamAV").startswith(f"{Topics.COMPONENTS}/")
         )
 
+    def test_accepts_valid_ids(self):
+        # Lowercase letters, digits, underscore and hyphen are accepted.
+        self.assertEqual(
+            Topics.component_state_topic("my-comp_1"),
+            "system/components/my-comp_1/state",
+        )
+
+    def test_rejects_invalid_ids(self):
+        # Wildcards, hierarchy separator, spaces, dots and empty strings
+        # cannot be topic segments: fail fast (programming error).
+        for bad in ("a+b", "a/b", "a#b", "a b", "a.b", "", "+", "#", "a$b"):
+            with self.subTest(component_id=bad):
+                with self.assertRaises(ValueError):
+                    Topics.component_state_topic(bad)
+
+    def test_case_variants_share_the_same_topic(self):
+        # Naming rule: the topic segment is the id lowercased, so two ids
+        # differing only by case map to the same retained slot.
+        self.assertEqual(
+            Topics.component_state_topic("ClamAV"),
+            Topics.component_state_topic("clamav"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

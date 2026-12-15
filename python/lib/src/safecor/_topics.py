@@ -8,6 +8,11 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import re
+
+# Character set accepted in a component id used as a topic segment.
+_COMPONENT_ID_RE = re.compile(r"[a-z0-9_-]+")
+
 
 class Topics:
     """This class defines MQTT topics for the API"""
@@ -100,5 +105,19 @@ class Topics:
 
         Returns:
             str: The retained state topic for the given component id.
+
+        Raises:
+            ValueError: If the id (lowercased) contains characters outside
+                ``[a-z0-9_-]+``: topic segments cannot hold the wildcards
+                (``+``, ``#``) or the hierarchy separator (``/``), and an
+                invalid id is a programming error rather than runtime data,
+                so this fails fast. Note that two ids differing only by case
+                (``"ClamAV"`` vs ``"clamav"``) map to the same topic.
         """
-        return f"{Topics.COMPONENTS}/{component_id.lower()}/state"
+        lower = component_id.lower()
+        if not _COMPONENT_ID_RE.fullmatch(lower):
+            raise ValueError(
+                f"Invalid component id for a topic segment: {component_id!r} "
+                "(allowed after lowercasing: [a-z0-9_-]+)"
+            )
+        return f"{Topics.COMPONENTS}/{lower}/state"
