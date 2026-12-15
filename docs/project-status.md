@@ -45,6 +45,7 @@ Validated on real hardware with run sheets: `docs/plans/test-channels-migration/
 
 | Issue | Subject | State |
 |-------|---------|-------|
+| #22 | Harden sys-usb (audit SEC-202, 2026-12-03) | In review — hardening restored on 2026-12-15 (commit `791bc91`: the `hardening.sh` call re-enabled in the `safecor-sys-usb` post-install), validation in progress; point kept open — SEC-202 also covers `kernel.modules_disabled` (still commented out, temporary measure of #256) |
 | #265 | Remove libvirt from Dom0 (design rule #10) | Backlog — see [architecture/decisions/0005-remove-libvirt-from-dom0.md](architecture/decisions/0005-remove-libvirt-from-dom0.md). Note: the libvirt is still required by the Dom0 in v2; the domain restart works without it (shell script) |
 | #257 | Port the unmerged 1.4 features (branch `feature-212`) to version-2 | Open — the inventory is in [plans/unmerged-1.4-features.md](../plans/unmerged-1.4-features.md) |
 | #252 | Write integration tests for Safecor Core (shell scripts, init.d, configs) | Open |
