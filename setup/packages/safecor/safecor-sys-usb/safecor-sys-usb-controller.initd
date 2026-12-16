@@ -53,6 +53,35 @@ start() {
     chown svc-sys-usb-controller:safecor /var/log/safecor/direct-mount.log
     chmod 660 /var/log/safecor/direct-mount.log
 
+    # Local persistent log of the controller process itself (stdout/stderr
+    # and exception tracebacks, issue #290). Same pattern as direct-mount.log:
+    # created by the root initd, owned by the controller user.
+    [ -f /var/log/safecor/sys-usb-controller.log ] || touch /var/log/safecor/sys-usb-controller.log
+    chown svc-sys-usb-controller:safecor /var/log/safecor/sys-usb-controller.log
+    chmod 660 /var/log/safecor/sys-usb-controller.log
+
+    # Core dump directory for the controller process (issue #290). Core dumps
+    # may contain sensitive memory data and the kernel writes them as the
+    # crashing process user (svc-sys-usb-controller), so the directory must
+    # be writable by that user and must not be world-accessible.
+    mkdir -p /var/log/safecor/cores
+    chown svc-sys-usb-controller:safecor /var/log/safecor/cores
+    chmod 770 /var/log/safecor/cores
+
+    # Diagnostic retention (SEC-001): keep the three most recent core dumps,
+    # remove the older ones at each service start, so repeated crashes cannot
+    # fill the persistent log partition; the newest cores survive restarts and
+    # consecutive reboots for analysis. Guarded so it can never fail the boot.
+    ls -1t /var/log/safecor/cores/core.* 2>/dev/null | tail -n +4 | xargs rm -f -- 2>/dev/null || true
+
+    # Core dump pattern (issue #290): a global kernel setting of the sys-usb
+    # DomU, acceptable on a single-purpose appliance; guarded so a failure
+    # never breaks boot.
+    echo '/var/log/safecor/cores/core.%e.%p.%t' > /proc/sys/kernel/core_pattern 2>/dev/null || true
+
+    # Let the daemonized controller dump cores (into the directory above).
+    ulimit -c unlimited
+
     start-stop-daemon --start --make-pidfile --exec /usr/bin/python3 --umask 0007 --pidfile /var/run/$name.pid --background --user svc-sys-usb-controller -- /usr/lib/safecor/bin/safecor-sys-usb-controller.py
 
     eend $?
