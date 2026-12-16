@@ -2,7 +2,7 @@
 
 > **Scope**: the generic hardware validation of the **component discovery** (catalogue IDs C1–C2) and **logging** (catalogue IDs G1–G3) feature areas ([features.md](../../specifications/features.md)). It validates the implemented behaviors end-to-end (payload fields, notifications, error paths, edge cases). **No regression checks** on other areas.
 >
-> **Last updated**: 2026-12-11
+> **Last updated**: 2026-12-16
 >
 > **References**: [features.md](../../specifications/features.md) (C1–C2, G1–G3), [protocol](../../development/protocol.md), [sheet conventions](../README.md), [direct USB mount sheet](direct-usb-mount.md) (the `safecor_direct_mount` component is its synchronization point).
 >
@@ -12,13 +12,15 @@
 
 | # | Function | Topic | Shape | Status |
 |---|----------|-------|-------|--------|
-| C1 | Discover components | `system/discover/components` | req/resp (shared response topic) | Testable |
-| C2 | Publish own components | `system/discover/components` (response topic) | resp | Testable (product side) |
+| C1 | Discover components | `system/discover/components` | req/resp (shared response topic) + retained per-component state notif | Testable |
+| C2 | Publish own components | `system/discover/components` (response topic) + `system/components/<id>/state` (retained) | resp + retained notif | Testable (product side) |
 | G1 | Log message | `system/events/{debug,info,warning,error,critical}` | notif | Testable |
 | G2 | Set log level | `system/events/set_loglevel` (bare topic) | req (no response) | Testable (recording caveat) |
 | G3 | Save log to a disk | `system/events/save_log` (bare topic) | req (no response) | Testable (recording caveat) |
 
 **C1 routing note**: the response topic `system/discover/components/response` is **shared** — both Dom0 and sys-usb publish on it, so one request yields **two** responses (one per provider).
+
+**Retained-state note (migration window)**: every component state publish is **double-published** — the legacy list on `system/discover/components/response` **and** each component as a **single object** on its dedicated **retained** topic `system/components/<component_id>/state` (`<component_id>` = the component `id` **lowercased**, validated `[a-z0-9_-]+`; the payload `id` field is **not** lowercased). A consumer subscribing **after** a publish receives the last-known state **immediately** (no re-query, no polling); a graceful shutdown publishes `off` on the retained topics. The C1 one-shot request/response pair is unchanged.
 
 **G2/G3 routing note**: these are **not** Dom0 req/resp pairs. The bare topics are handled by the `Logger` of whichever domain has a **recording** Logger (the product's `Api(recording=True)` subscribes to `system/events/#` at connect time). There is **no response** — the effect is local to the recording domain.
 
@@ -68,7 +70,7 @@ Each item: **PASS** / **FAIL** / **N/A** + a note.
 
 **Procedure**: `system/discover/components/request` `{}`.
 
-**Expected**: **two** responses on `system/discover/components/response` — one from Dom0 (a single `safecor_system_controller` entry, `ready`) and one from sys-usb (three entries: `safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`).
+**Expected**: **two** responses on `system/discover/components/response` — one from Dom0 (a single `safecor_system_controller` entry, `ready`) and one from sys-usb (three entries: `safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`). Each component is **also** delivered on its dedicated **retained** topic `system/components/<id>/state` (single object, `id` **lowercased** in the topic): subscribing to one of them after this request delivers the last-known state immediately — no re-query.
 
 Result: ____
 
@@ -102,7 +104,8 @@ Result: ____
   - `{"id": "safecor_input_controller", "domain_name": "sys-usb", "label": "Input controller", "type": "core", "state": "<state>"}`;
   - `{"id": "safecor_direct_mount", "domain_name": "sys-usb", "label": "Direct USB mount", "type": "core", "state": "<state>"}`;
 - every `state` is a **string** ∈ `unknown` / `starting` / `ready` / `error` / `off`;
-- the `safecor_direct_mount` state is `ready` at steady state (it is `starting` while the SFTP channels come up, `off` on shutdown — see the [direct USB mount sheet](direct-usb-mount.md)).
+- the `safecor_direct_mount` state is `ready` at steady state (it is `starting` while the SFTP channels come up, `off` on shutdown — see the [direct USB mount sheet](direct-usb-mount.md));
+- every entry is **mirrored** on its retained topic `system/components/<id-lowercased>/state`: the payload is the **same single object** (the `id` field keeps its original casing), and the topic segment matches `[a-z0-9_-]+`.
 
 Result: ____
 
@@ -114,7 +117,8 @@ Result: ____
 
 - during the restart, the `safecor_direct_mount` entry is `starting` (or absent while the controller is down);
 - after the restart, it is `ready` again;
-- the `safecor_disk_controller` / `safecor_input_controller` entries follow the controller state.
+- the `safecor_disk_controller` / `safecor_input_controller` entries follow the controller state;
+- the retained topics follow the same transitions — the graceful shutdown publishes `off` (no stale `ready` survives the restart) — and stay **consistent** with the legacy response list at every phase (double-publish migration window).
 
 Result: ____
 
@@ -122,7 +126,7 @@ Result: ____
 
 **Procedure**: from the product (Mode B: the product's `Api.publish_components([...])`; Mode A: publish directly on `system/discover/components/response`), then issue a C1 request.
 
-**Expected**: the product's component entries appear on the shared response topic alongside the platform's (the topic is shared — there is no per-domain routing).
+**Expected**: the product's component entries appear on the shared response topic alongside the platform's (the topic is shared — there is no per-domain routing). Mode B additionally **double-publishes**: `Api.publish_components` also publishes each entry retained on its dedicated topic `system/components/<id>/state`; an entry without a valid `id` is skipped on the retained side (warning logged) but still appears in the legacy list.
 
 Result: ____
 

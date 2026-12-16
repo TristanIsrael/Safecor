@@ -17,6 +17,7 @@ The core controller is the control side for shared services: it runs on **Dom0**
 | System information | `system/info` (request/response) |
 | Energy state | `system/energy/state` |
 | Component discovery | `system/discover/components` |
+| Component state (retained) | `system/components/<component_id>/state` |
 | Ping / keepalive | `system/misc/ping` |
 | Settings / languages | `system/settings/languages/{list,default,current,set}`, `system/settings/changed` (notification) |
 | GUI switch | `system/gui/switch` |

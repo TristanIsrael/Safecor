@@ -2,7 +2,7 @@
 
 > **Scope**: the single global hardware validation sheet over the **whole function catalogue** ([features.md](../specifications/features.md)) — one pass over every function the platform exposes, to validate that the appliance as a whole behaves as the catalogue describes. Part A is a ~30-minute smoke per area; Part B is the exhaustive ID matrix plus the cross-area checks. The per-area sheets in [features/](features/) go deeper on one area at a time; this sheet complements them, it does not replace them.
 >
-> **Last updated**: 2026-12-11
+> **Last updated**: 2026-12-16
 >
 > **References**: [features.md](../specifications/features.md) (the function catalogue, S1–TP5 + NFRs), [protocol](../development/protocol.md) (the MQTT contract, with the code ↔ doc mismatch notes), [sheet conventions](README.md).
 >
@@ -86,7 +86,7 @@ Result: ____
 
 **Procedure**: `system/discover/components/request` `{}`.
 
-**Expected**: **two** responses on `system/discover/components/response` (the topic is shared): one from Dom0 (`safecor_system_controller`, `ready`) and one from sys-usb (`safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`).
+**Expected**: **two** responses on `system/discover/components/response` (the topic is shared): one from Dom0 (`safecor_system_controller`, `ready`) and one from sys-usb (`safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`). Each component is **also** published as a **retained** single object on `system/components/<id>/state` (`id` lowercased): subscribing later delivers the last-known state immediately — migration double-publish, the request/response pair is unchanged ([protocol](../development/protocol.md)).
 
 Result: ____
 
@@ -185,8 +185,8 @@ All five functions are **BLOCKED** by known code bugs at the time of writing —
 
 | ID | Request topic / payload | Expected response / notification | Status |
 |----|-------------------------|----------------------------------|--------|
-| C1 | `system/discover/components/request` `{}` | **two** responses on the shared topic `system/discover/components/response`: one from Dom0 (`safecor_system_controller`) and one from sys-usb (`safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`); each entry is `{"id", "domain_name", "label", "type", "state"}` with `state` ∈ `unknown` \| `starting` \| `ready` \| `error` \| `off` | Testable |
-| C2 | — (the product publishes its own component states on the same response topic) | the product's entries appear alongside the platform's | Testable (product side) |
+| C1 | `system/discover/components/request` `{}` | **two** responses on the shared topic `system/discover/components/response`: one from Dom0 (`safecor_system_controller`) and one from sys-usb (`safecor_disk_controller`, `safecor_input_controller`, `safecor_direct_mount`); each entry is `{"id", "domain_name", "label", "type", "state"}` with `state` ∈ `unknown` \| `starting` \| `ready` \| `error` \| `off`; the same states are **also** published retained per component on `system/components/<id>/state` (migration double-publish) | Testable |
+| C2 | — (the product publishes its own component states on the same response topic) | the product's entries appear alongside the platform's; `Api.publish_components` also publishes each entry retained on `system/components/<id>/state` (double-publish during the migration window) | Testable (product side) |
 
 ### B7 — Logging (G1–G3, published by the `Logger` of any domain)
 
