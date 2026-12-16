@@ -30,7 +30,7 @@ whether the emulator already fakes it.
 **Message shapes** (see [protocol.md](../development/protocol.md)): *req/resp* = a `<topic>/request` answered by a
 `<topic>/response`; *notif* = an asynchronous event published on a bare topic (one exception: **component
 state notifications** use a dedicated **retained** topic with a `/state` suffix — see
-[Discover the components of the system](../development/protocol.md#discover-the-components-of-the-system));
+[The state of a component changed](../development/protocol.md#the-state-of-a-component-changed));
 *cmd* = a request with a workflow side effect.
 
 ---

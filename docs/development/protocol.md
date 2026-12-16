@@ -8,7 +8,7 @@
 
 ## Topic model
 
-Topics use a `group/verb` structure. Every **query/answer** pair uses the suffixes `/request` and `/response` (same topic, different suffix); **notifications** are published on a bare topic — with one exception: component **state notifications** use a dedicated **retained** topic with a `/state` suffix (see [Discover the components of the system](#discover-the-components-of-the-system)). The three message shapes:
+Topics use a `group/verb` structure. Every **query/answer** pair uses the suffixes `/request` and `/response` (same topic, different suffix); **notifications** are published on a bare topic — with one exception: component **state notifications** use a dedicated **retained** topic with a `/state` suffix (see [The state of a component changed](#the-state-of-a-component-changed)). The three message shapes:
 
 - **Request** — a command from a DomU to the platform (`RequestFactory` builds the payload), published on `<topic>/request`.
 - **Response** — the answer, published on `<topic>/response`.
@@ -202,13 +202,7 @@ Log events are **notifications** published by the `Logger` of any domain (and by
 
 **⚠ (M2)**: the Wiki types `state` as `(int)`; the code `ComponentState` values are **strings** (`ready`, `error`, …).
 
-**Component state notifications (retained)** — in addition to the one-shot request/response pair above, every component publishes its state changes on a dedicated **retained** topic:
-
-- Topic: `system/components/<component_id>/state` (`Topics.component_state_topic`) — `<component_id>` is the component `id` **lowercased**, validated against `[a-z0-9_-]+` (anything else raises `ValueError`; two ids differing only by case map to the same topic).
-- Payload: the **single component object** — the same shape as one entry of the `components` list above (`id`, `domain_name`, `label`, `type`, `state`, `version`, `description`); the `id` field is **not** lowercased.
-- Retention: each component owns one retained slot holding its latest state payload — a consumer subscribing **after** a component has already published receives the last-known state immediately on subscription (no re-query, no polling).
-
-Publishers: `Api.publish_components` (product components) and the platform controllers (`__publish_component_states`). During the migration window the platform controllers **double-publish** each state change — the legacy `system/discover/components/response` list **and** the retained topic. A graceful shutdown publishes `off` on the retained topics, so no stale `ready` survives a restart. Consumers subscribe once to the retained topic and react to every delivery; the one-shot `discover_components` request/response pair above is unchanged and still covers the initial fetch.
+**Component state notifications (retained)**: each component additionally publishes its state changes on a dedicated retained topic — see [The state of a component changed](#the-state-of-a-component-changed). During the migration window each state change is double-published on both channels.
 
 ### Get the energy state
 
@@ -284,6 +278,16 @@ Publishers: `Api.publish_components` (product components) and the platform contr
 
 - Topic: `system/disks/state` — `{ "disk": "disk1", "state": "connected" }`
 - States: `connected`, `disconnected`, `mounted`, `unmounted`.
+
+### The state of a component changed
+
+*Every component publishes its state changes on a dedicated **retained** topic, in addition to the one-shot request/response pair of [Discover the components of the system](#discover-the-components-of-the-system).*
+
+- Topic: `system/components/<component_id>/state` (`Topics.component_state_topic`) — `<component_id>` is the component `id` **lowercased**, validated against `[a-z0-9_-]+` (anything else raises `ValueError`; two ids differing only by case map to the same topic).
+- Payload: the **single component object** — the same shape as one entry of the `components` list of the discovery response (`id`, `domain_name`, `label`, `type`, `state`, `version`, `description`); the `id` field is **not** lowercased.
+- Retention: each component owns one retained slot holding its latest state payload — a consumer subscribing **after** a component has already published receives the last-known state immediately on subscription (no re-query, no polling).
+
+Publishers: `Api.publish_components` (product components) and the platform controllers (`__publish_component_states`). During the migration window the platform controllers **double-publish** each state change — the legacy `system/discover/components/response` list **and** the retained topic. A graceful shutdown publishes `off` on the retained topics, so no stale `ready` survives a restart. Consumers subscribe once to the retained topic and react to every delivery; the one-shot `discover_components` request/response pair is unchanged and still covers the initial fetch.
 
 ### The GUI is ready
 
