@@ -1143,6 +1143,39 @@ class TestOnMessageRouting(DirectMountManagerBase):
             self.manager._DirectMountManager__component_state, ComponentState.READY
         )
 
+    def test_routes_retained_component_state(self):
+        """Migration: the dedicated retained topic of the component drives
+        the same state machine as the legacy discovery response."""
+        self.manager._DirectMountManager__on_message(
+            f"system/components/{Constants.SAFECOR_DIRECT_MOUNT}/state",
+            {"id": Constants.SAFECOR_DIRECT_MOUNT, "state": ComponentState.READY.value},
+        )
+        self.assertEqual(
+            self.manager._DirectMountManager__component_state, ComponentState.READY
+        )
+
+    def test_ignores_retained_state_of_other_component(self):
+        self.manager._DirectMountManager__on_message(
+            "system/components/clamav/state",
+            {"id": "ClamAV", "state": ComponentState.READY.value},
+        )
+        self.assertEqual(
+            self.manager._DirectMountManager__component_state, ComponentState.UNKNOWN
+        )
+        self.assertFalse(self.manager._DirectMountManager__work_event.is_set())
+
+    def test_ignores_malformed_retained_component_state(self):
+        # A payload without an id cannot be fed to the helper: it is ignored
+        # (the legacy discovery channel keeps working).
+        self.manager._DirectMountManager__on_message(
+            f"system/components/{Constants.SAFECOR_DIRECT_MOUNT}/state",
+            {"label": "no id"},
+        )
+        self.assertEqual(
+            self.manager._DirectMountManager__component_state, ComponentState.UNKNOWN
+        )
+        self.assertFalse(self.manager._DirectMountManager__work_event.is_set())
+
     def test_ignores_other_topics(self):
         self.manager._DirectMountManager__on_message(
             f"{Topics.LIST_DISKS}/response", {"disks": []}
@@ -1162,6 +1195,11 @@ class TestOnReadyAndQuery(DirectMountManagerBase):
         topics = [c.args[0] for c in self.api.subscribe.call_args_list]
         self.assertIn(f"{Topics.MY_CONFIG}/response", topics)
         self.assertIn(f"{Topics.DISCOVER_COMPONENTS}/response", topics)
+        # Migration: the dedicated retained topic of the component is also
+        # subscribed (the broker delivers the last state on subscription).
+        self.assertIn(
+            f"system/components/{Constants.SAFECOR_DIRECT_MOUNT}/state", topics
+        )
         self.assertIn(Topics.DISK_STATE, topics)
         self.api.discover_components.assert_called_once()
         query.assert_called_once()

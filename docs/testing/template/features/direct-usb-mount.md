@@ -2,7 +2,7 @@
 
 > **Scope**: the generic hardware validation of the **direct USB mount** feature (v2) — a business DomU mounts `/media/usb` directly from `sys-usb` over a vchan SFTP channel (sshfs). It validates the implemented behaviors of the `DirectMountManager` (DomU) and its self-heal paths. **No regression checks** on other features.
 >
-> **Last updated**: 2026-12-11
+> **Last updated**: 2026-12-16
 >
 > **References**: [architecture component doc](../../architecture/components/direct-usb-mount.md), [topology spec](../../specifications/topology.md) (`domains.<entry>.direct_mount`), [protocol](../../development/protocol.md), [sheet conventions](../README.md).
 >
@@ -39,6 +39,7 @@ Pick one (or both) and record which was used:
   ```console
   mosquitto_sub -h <dom0-ip> -p 1883 -t 'system/disks/state' -v
   mosquitto_sub -h <dom0-ip> -p 1883 -t 'system/discover/components' -v
+  mosquitto_sub -h <dom0-ip> -p 1883 -t 'system/components/safecor_direct_mount/state' -v
   mosquitto_sub -h <dom0-ip> -p 1883 -t 'system/events/#' -v
   ```
 
@@ -98,7 +99,7 @@ ls /media/usb
 - `mount` shows `none:/media/usb on /media/usb type fuse.sshfs` (with `ro` in the options when the mode is `ro`).
 - `ls /media/usb` shows the disk label directory with the recorded content.
 - The DomU log contains `direct_mount enabled (mode=…)`, `attempting to mount /media/usb via sshfs`, `/media/usb mounted (mode=…)`.
-- (Mode A) the `safecor_direct_mount` component reached `READY` on `system/discover/components`.
+- (Mode A) the `safecor_direct_mount` component reached `READY` on `system/discover/components` **and** on its retained topic `system/components/safecor_direct_mount/state` (during the migration window the manager subscribes to both; the retained channel delivers the last-known state immediately on subscribe — no polling).
 
 **Acceptance**: the mount is up at boot, before any disk event.
 
@@ -195,12 +196,12 @@ Result: ____
 
 ### B6 — Payload verification
 
-**Procedure** (Mode A): subscribe to `system/disks/state` and `system/discover/components` (see §Observation modes), then perform one unplug/replug cycle and one `sys-usb` controller restart.
+**Procedure** (Mode A): subscribe to `system/disks/state`, `system/discover/components` **and** `system/components/safecor_direct_mount/state` (see §Observation modes), then perform one unplug/replug cycle and one `sys-usb` controller restart.
 
 **Expected**:
 
 - Every `system/disks/state` notification carries exactly `{"disk": "<label>", "state": "<state>"}` with `state` ∈ `connected` / `disconnected` (physical USB disks never publish `mounted` / `unmounted` — those are archive-mount only).
-- The `safecor_direct_mount` component entry on `system/discover/components` carries `{"id": "safecor_direct_mount", "domain_name": "sys-usb", "label": "Direct USB mount", "type": "core", "state": "<state>"}` with `state` a **string** (`starting` while the SFTP channels come up, `ready` when all are alive, `off` on shutdown).
+- The `safecor_direct_mount` component entry on `system/discover/components` carries `{"id": "safecor_direct_mount", "domain_name": "sys-usb", "label": "Direct USB mount", "type": "core", "state": "<state>"}` with `state` a **string** (`starting` while the SFTP channels come up, `ready` when all are alive, `off` on shutdown). The same entry is **also** delivered on the retained topic as a **single object** (the topic segment is the lowercased id); during the migration window both channels carry the same state — the manager subscribes to both plus the one-shot `discover_components` request, with **no polling**.
 - The `direct_mount enabled (mode=…)` line appears **once** per manager start, before the first mount attempt (the mount mode comes from the one-shot `my_config` query, not from polling).
 
 Result: ____

@@ -280,12 +280,27 @@ class TestDom0Controller(unittest.TestCase):
 
     def test_handle_discover_components(self):
         self.ctrl._Dom0Controller__handle_discover_components()
-        self.mqtt.publish.assert_called_once()
-        topic, payload = self.mqtt.publish.call_args[0]
+        # Migration double-publish: legacy response + retained per-component topic.
+        self.assertEqual(self.mqtt.publish.call_count, 2)
+        topic, payload = self.mqtt.publish.call_args_list[0][0]
         self.assertEqual(topic, f"{Topics.DISCOVER_COMPONENTS}/response")
         comp = payload["components"][0]
         self.assertEqual(comp["id"], Constants.SAFECOR_SYSTEM_CONTROLLER)
         self.assertEqual(comp["state"], ComponentState.READY.value)
+
+    def test_handle_discover_components_retained(self):
+        """Migration: the component state is also published as a retained
+        message on its dedicated topic."""
+        self.ctrl._Dom0Controller__handle_discover_components()
+        call = self.mqtt.publish.call_args_list[1]
+        topic, payload = call[0]
+        self.assertEqual(
+            topic,
+            f"system/components/{Constants.SAFECOR_SYSTEM_CONTROLLER}/state",
+        )
+        self.assertEqual(payload["id"], Constants.SAFECOR_SYSTEM_CONTROLLER)
+        self.assertEqual(payload["state"], ComponentState.READY.value)
+        self.assertTrue(call.kwargs.get("retain"))
 
     # --- repository path -------------------------------------------------
 

@@ -8,6 +8,11 @@ Safecor Licence — see python/lib/LICENCE.md
 .. author:: Tristan Israël
 """
 
+import re
+
+# Character set accepted in a component id used as a topic segment.
+_COMPONENT_ID_RE = re.compile(r"[a-z0-9_-]+")
+
 
 class Topics:
     """This class defines MQTT topics for the API"""
@@ -25,6 +30,7 @@ class Topics:
     GUI = f"{SYSTEM}/gui"
     TOPOLOGY = f"{SYSTEM}/topology"
     DIRECT_MOUNT = f"{SYSTEM}/direct-mount"
+    COMPONENTS = f"{SYSTEM}/components"
 
     DEBUGGING = f"{SYSTEM}/debugging"
 
@@ -81,3 +87,37 @@ class Topics:
 
     # Topology
     MY_CONFIG = f"{TOPOLOGY}/my_config"
+
+    @staticmethod
+    def component_state_topic(component_id: str) -> str:
+        """Return the retained per-component state topic for a component id.
+
+        The topic segment is the component id lowercased, e.g. ``"ClamAV"``
+        maps to ``"system/components/clamav/state"``. Each component owns
+        one retained slot holding its latest state payload, so consumers
+        subscribed to this topic receive the current state immediately on
+        subscription, even if the component published before the consumer
+        started.
+
+        Args:
+            component_id(str): The component identifier as used in the
+                ``"id"`` field of component state payloads.
+
+        Returns:
+            str: The retained state topic for the given component id.
+
+        Raises:
+            ValueError: If the id (lowercased) contains characters outside
+                ``[a-z0-9_-]+``: topic segments cannot hold the wildcards
+                (``+``, ``#``) or the hierarchy separator (``/``), and an
+                invalid id is a programming error rather than runtime data,
+                so this fails fast. Note that two ids differing only by case
+                (``"ClamAV"`` vs ``"clamav"``) map to the same topic.
+        """
+        lower = component_id.lower()
+        if not _COMPONENT_ID_RE.fullmatch(lower):
+            raise ValueError(
+                f"Invalid component id for a topic segment: {component_id!r} "
+                "(allowed after lowercasing: [a-z0-9_-]+)"
+            )
+        return f"{Topics.COMPONENTS}/{lower}/state"

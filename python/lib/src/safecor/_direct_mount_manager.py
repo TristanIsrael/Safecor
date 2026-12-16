@@ -215,9 +215,18 @@ class DirectMountManager:
         request): it triggers the explicit remount on USB disk connect /
         disconnect (the sshfs client hangs on a USB unplug — the vchan
         close is not propagated — so the watchdog alone never remounts).
+
+        Migration: the dedicated retained topic of the
+        ``safecor_direct_mount`` component is also subscribed — the broker
+        delivers the last published state immediately on subscription,
+        covering the subscribe-after-publish race without any polling
+        (NFR-3).
         """
         self.__api.subscribe(f"{Topics.MY_CONFIG}/response")
         self.__api.subscribe(f"{Topics.DISCOVER_COMPONENTS}/response")
+        self.__api.subscribe(
+            Topics.component_state_topic(Constants.SAFECOR_DIRECT_MOUNT)
+        )
         self.__api.subscribe(Topics.DISK_STATE)
         self.__api.discover_components()
         if self.__mount_mode is None and not self.__disabled:
@@ -233,9 +242,27 @@ class DirectMountManager:
             self.__on_components_response(payload)
             return
 
+        if topic == Topics.component_state_topic(Constants.SAFECOR_DIRECT_MOUNT):
+            self.__on_component_state(payload)
+            return
+
         if topic == Topics.DISK_STATE:
             self.__on_disk_state(payload)
             return
+
+    def __on_component_state(self, payload: dict) -> None:
+        """Retained per-component state notification (migration channel).
+
+        The retained topic carries a single component entry: it is wrapped
+        in the ``components`` list shape expected by the helper before
+        feeding the shared component-state handler. A malformed payload is
+        ignored (the legacy discovery channel keeps working).
+        """
+        if not isinstance(payload, dict) or "id" not in payload:
+            self.__log("warn", "ignoring a malformed component state payload")
+            return
+
+        self.__on_components_response({"components": [payload]})
 
     def __on_disk_state(self, payload: dict) -> None:
         """DISK_STATE notification: debounces and enqueues the disk event.

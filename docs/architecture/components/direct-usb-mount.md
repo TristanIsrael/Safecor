@@ -43,7 +43,7 @@ The DISK_STATE subscriber (point 6 in the `DirectMountManager` section) adds a *
 
 ## The `safecor_direct_mount` component (the single synchronization point)
 
-The readiness of the SFTP side is published as the state of the **`safecor_direct_mount`** component, on `system/discover/components`, by the `SysUsbController` (sys-usb). It is the **single synchronization point** of the feature (NFR-3): the consumers react to its notification, they never poll.
+The readiness of the SFTP side is published as the state of the **`safecor_direct_mount`** component by the `SysUsbController` (sys-usb). During the migration window each state change is **double-published**: the legacy `system/discover/components` list **and** a dedicated **retained** topic `system/components/safecor_direct_mount/state` (a consumer subscribing later receives the last-known state immediately, without re-querying). It is the **single synchronization point** of the feature (NFR-3): the consumers react to its notification, they never poll.
 
 | State | Meaning |
 |-------|---------|
@@ -67,7 +67,7 @@ The fix uses a **per-domain wrapper script** (`/usr/lib/safecor/tmp/sandbox-<dom
 
 Runs as a standalone process in the DomU. **Event-driven (NFR-3)** — it keeps a persistent MQTT client for the whole process life and reacts to the bus instead of polling:
 
-1. At subscribe time it issues the two one-shot requests allowed by NFR-3: a `my_config` query (the domain's mount mode) and a `discover_components` request (the component states).
+1. At subscribe time it issues the two one-shot requests allowed by NFR-3: a `my_config` query (the domain's mount mode) and a `discover_components` request (the component states). Besides the one-shot responses, it subscribes to the dedicated **retained** topic `system/components/safecor_direct_mount/state`: the last-known state is delivered immediately on subscribe and every later state change arrives as a notification (during the migration window the controller double-publishes on both channels).
 2. The one-shot `my_config` answer determines the mode: `RO`/`RW` ⇒ enabled, `False` (not enabled) ⇒ the process logs and **exits cleanly**.
 3. On every `safecor_direct_mount` notification it updates the component state (a state update only — NFR-1) and wakes a worker thread:
    - `READY` + mode known + not mounted ⇒ generate the `vchan-sftp` script and mount `/media/usb` with sshfs (read-only option when the mode is `ro`), then start a watchdog thread blocked on the sshfs process.

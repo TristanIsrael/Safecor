@@ -51,9 +51,9 @@ class MockSysUsbController:
         if self.__event_bus is not None:
             self.__event_bus.publish(stream, "SysUsb", text, payload)
 
-    def __publish(self, topic: str, payload: dict):
+    def __publish(self, topic: str, payload: dict, retain: bool = False):
         self.__emit("mqtt_events", f"SysUsb -> {topic}", payload)
-        self.__mqtt_client.publish(topic, payload)
+        self.__mqtt_client.publish(topic, payload, retain=retain)
 
     def __log(self, message: str):
         self.__emit("platform_log", message)
@@ -265,29 +265,39 @@ class MockSysUsbController:
             self.__handle_unmount(payload)
 
     def __handle_discover_components(self):
-        response = {
-            "components": [
-                {
-                    "id": Constants.SAFECOR_DISK_CONTROLLER,
-                    "label": "Mock disk controller",
-                    "type": "core",
-                    "state": "ready",
-                },
-                {
-                    "id": Constants.SAFECOR_INPUT_CONTROLLER,
-                    "label": "Mock input controller",
-                    "type": "core",
-                    "state": "ready",
-                },
-                {
-                    "id": Constants.SAFECOR_SYSTEM_CONTROLLER,
-                    "label": "Mock Dom0 controller",
-                    "type": "core",
-                    "state": "ready",
-                },
-            ]
-        }
-        self.__publish(f"{Topics.DISCOVER_COMPONENTS}/response", response)
+        components = [
+            {
+                "id": Constants.SAFECOR_DISK_CONTROLLER,
+                "label": "Mock disk controller",
+                "type": "core",
+                "state": "ready",
+            },
+            {
+                "id": Constants.SAFECOR_INPUT_CONTROLLER,
+                "label": "Mock input controller",
+                "type": "core",
+                "state": "ready",
+            },
+            {
+                "id": Constants.SAFECOR_SYSTEM_CONTROLLER,
+                "label": "Mock Dom0 controller",
+                "type": "core",
+                "state": "ready",
+            },
+        ]
+        self.__publish(
+            f"{Topics.DISCOVER_COMPONENTS}/response",
+            ResponseFactory.create_response_component_state(components),
+        )
+        # Migration: also publish each component state on its dedicated
+        # retained topic, mirroring the double-publish of the real
+        # controllers.
+        for component in components:
+            self.__publish(
+                Topics.component_state_topic(component["id"]),
+                component,
+                retain=True,
+            )
 
     def __handle_list_files(self, payload: dict):
         if not MqttHelper.check_payload(payload, ["disk", "recursive", "from_dir"]):

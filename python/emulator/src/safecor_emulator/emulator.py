@@ -332,28 +332,64 @@ class Emulator:
 
         Publishes a ``DISCOVER_COMPONENTS`` request and collects all responses
         from every peer (mock core domains and external product components)
-        over a short window. Each entry is ``{"name": <label>, "state": <state>}``.
+        over a short window. During the migration window the peers publish on
+        both channels: the legacy ``DISCOVER_COMPONENTS/response`` and the
+        retained per-component topics ``system/components/<id>/state``. Both
+        channels are collected and the entries are deduplicated by component
+        id (a later arrival overwrites an earlier one). Retained deliveries
+        received at subscribe time are ignored (collection on the retained
+        channel starts only once the request has been published), so the
+        retained channel contributes the states published after the request
+        while the legacy channel covers the initial fetch. Each entry is
+        ``{"name": <label>, "state": <state>}``.
         Returns an empty list when the emulator is not running.
         """
         if self._sys_usb is None:
             return []
         from safecor import ConnectionType, MqttClient, Topics
 
-        responses: list = []
+        # Component id -> entry; later arrivals overwrite earlier ones.
+        collected: dict = {}
         connected = threading.Event()
+        request_sent = threading.Event()
         client = MqttClient(
             f"emulator-{self._instance_id}-{uuid.uuid4().hex[:6]}",
             ConnectionType.TCP_DEBUG,
             self.host,
         )
 
+        def collect(entries: list) -> None:
+            for comp in entries:
+                if not isinstance(comp, dict):
+                    continue
+                comp_id = comp.get("id")
+                if comp_id is None:
+                    continue
+                collected[comp_id] = {
+                    "name": comp.get("label") or comp_id,
+                    "state": comp.get("state", "unknown"),
+                }
+
         def on_connected():
             client.subscribe(f"{Topics.DISCOVER_COMPONENTS}/response")
+            # Migration: also collect the retained per-component states.
+            client.subscribe(f"{Topics.COMPONENTS}/#")
             connected.set()
 
         def on_message(topic, msg_payload):
-            if topic == f"{Topics.DISCOVER_COMPONENTS}/response":
-                responses.append(msg_payload)
+            if topic == f"{Topics.DISCOVER_COMPONENTS}/response" and isinstance(
+                msg_payload, dict
+            ):
+                collect(msg_payload.get("components", []))
+            # The retained messages delivered on subscription can be
+            # stale (leftovers of a previous run): only collect the
+            # retained channel once the request has been published.
+            elif (
+                topic.startswith(f"{Topics.COMPONENTS}/")
+                and request_sent.is_set()
+                and isinstance(msg_payload, dict)
+            ):
+                collect([msg_payload])
 
         client.on_connected = on_connected
         client.on_message = on_message
@@ -363,6 +399,7 @@ class Emulator:
                 return []
             time.sleep(0.2)
             client.publish(f"{Topics.DISCOVER_COMPONENTS}/request", {})
+            request_sent.set()
             # Collect all responses over a 2 s window (external components
             # in separate processes may respond slightly later than in-process peers).
             time.sleep(2.0)
@@ -372,17 +409,7 @@ class Emulator:
             except Exception:
                 pass
 
-        components: list[dict[str, str]] = []
-        for response in responses:
-            if isinstance(response, dict):
-                for comp in response.get("components", []):
-                    components.append(
-                        {
-                            "name": comp.get("label") or comp.get("id") or "?",
-                            "state": comp.get("state", "unknown"),
-                        }
-                    )
-        return components
+        return list(collected.values())
 
     # --- fake input --------------------------------------------------------
     def inject_key(self, key, pressed: bool = True):
