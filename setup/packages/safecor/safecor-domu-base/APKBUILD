@@ -7,7 +7,7 @@
 # Maintainer: Tristan Israël <tristan.israel@alefbet.net>
 pkgname=safecor-domu-base
 pkgver=2.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Safecor - Base package for business domain"
 url="https://www.alefbet.net/"
 arch="all"
@@ -18,9 +18,9 @@ builddir="$srcdir/$pkgname-$pkgver"
 checkdepends=""
 install="$pkgname.post-install"
 subpackages=""
-replaces=""
+replaces="fuse-common"
 options="!check"  # no tests provided
-source=""
+source="fuse.conf"
 
 package() {
     mkdir -p "$pkgdir"/usr/lib/safecor/etc
@@ -36,4 +36,11 @@ package() {
     install -m 755 init/setup-vchan.initd "$pkgdir"/etc/init.d/setup-vchan
     install -m 755 init/restart-monitor.initd "$pkgdir"/etc/init.d/restart-monitor
     install -m 644 doas-svc-restart-monitor.conf "$pkgdir"/etc/doas.d/doas-svc-restart-monitor.conf
+    # fuse: activate user_allow_other so the direct mount can use
+    # allow_other and stay readable by the other DomU users (issue #289).
+    install -D -m644 "$srcdir"/fuse.conf "$pkgdir"/etc/fuse.conf
 }
+
+sha512sums="
+ba274975e3c728b600dc828024f14d880183e1ca5a1214f121d20424398c402791bb85ae7eddf1118ed13801b6645bdc96946e666658999a17298e927a4afb21  fuse.conf
+"

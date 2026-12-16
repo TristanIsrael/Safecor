@@ -679,6 +679,16 @@ class DirectMountManager:
     def __sshfs_opts(self) -> str:
         """The sshfs options of the direct mount.
 
+        ``allow_other`` (issue #289): the mount point is made readable by
+        the other users of the DomU (e.g. the analysis account), not only
+        by the mounting user. It requires ``user_allow_other`` to be
+        active in the DomU's ``/etc/fuse.conf`` (shipped by the
+        ``safecor-domu-base`` package): fusermount enforces that setting
+        only for non-root mounters, and the direct-mount service runs as
+        root today, so shipping it is defense-in-depth and future-proofs
+        a privilege drop — the two changes ship together as one coherent
+        fix.
+
         No ``reconnect`` (issue #280): the SFTP session's lifetime is tied
         to the sshfs process's lifetime. A session loss (the sys-usb mdev
         hook kills the server-side sessions on every USB event, or the
@@ -693,7 +703,8 @@ class DirectMountManager:
         """
         opts = (
             f"ssh_command={VCHAN_SFTP_SCRIPT_PATH},"
-            "noexec,nosuid,nodev,default_permissions,max_read=131072"
+            "noexec,nosuid,nodev,default_permissions,max_read=131072,"
+            "allow_other"
         )
         if self.__mount_mode == MountMode.RO:
             opts += ",ro"
