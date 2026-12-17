@@ -27,6 +27,19 @@ modprobe xen_gntdev
 modprobe xen_evtchn
 modprobe xen_gnttab
 
+# Enable zram compressed swap (lz4) as a memory safety valve.
+# Volatile (RAM-only, no persistent data); guards against boot-time OOM.
+if [ ! -e /dev/zram0 ]; then
+    modprobe zram
+fi
+if [ -e /dev/zram0 ] && [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = "0" ]; then
+    echo lz4 > /sys/block/zram0/comp_algorithm || \
+        echo "WARNING: lz4 unavailable for zram; keeping default algorithm" >&2
+    echo 200M > /sys/block/zram0/disksize
+    mkswap /dev/zram0 > /dev/null
+    swapon -p 100 /dev/zram0
+fi
+
 # Create accounts and handle permissions
 echo "**** Creating service accounts"
 addgroup -g 2000 safecor
@@ -67,6 +80,5 @@ udevadm trigger
 # Optimize the kernel RAM usage for 9P performance and stability
 sysctl vm.vfs_cache_pressure=200
 sysctl vm.compaction_proactiveness=100
-sysctl vm.min_free_kbytes=102400
 
 exit 0
