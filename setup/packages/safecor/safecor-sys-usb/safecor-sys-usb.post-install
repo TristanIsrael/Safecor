@@ -27,6 +27,29 @@ modprobe xen_gntdev
 modprobe xen_evtchn
 modprobe xen_gnttab
 
+# Enable zram compressed swap (lz4) as a memory safety valve. Size is 50%
+# of the memory assigned to this domain. Volatile (RAM-only, no persistent
+# data); guards against boot-time OOM.
+if [ ! -e /dev/zram0 ]; then
+    modprobe zram || echo "WARNING: failed to load zram module; continuing without swap" >&2
+fi
+if [ -e /dev/zram0 ] && [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = "0" ]; then
+    memtotal_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+    if [ -n "$memtotal_kb" ] && [ "$memtotal_kb" -gt 0 ]; then
+        echo lz4 > /sys/block/zram0/comp_algorithm || \
+            echo "WARNING: lz4 unavailable for zram; keeping default algorithm" >&2
+        echo $(( memtotal_kb * 512 )) > /sys/block/zram0/disksize
+        mkswap /dev/zram0 > /dev/null
+        if swapon -p 100 /dev/zram0 && grep -q zram /proc/swaps; then
+            echo "zram swap active on /dev/zram0"
+        else
+            echo "WARNING: zram swap not active; continuing without swap" >&2
+        fi
+    else
+        echo "WARNING: unable to read MemTotal; skipping zram setup" >&2
+    fi
+fi
+
 # Create accounts and handle permissions
 echo "**** Creating service accounts"
 addgroup -g 2000 safecor
@@ -64,9 +87,8 @@ udevadm trigger
 # Call hardening script
 /usr/lib/safecor/bin/hardening.sh
 
-# Optimize the kernel RAM usage for 9P performance and stability
+# Optimize the kernel RAM usage for performance and stability
 sysctl vm.vfs_cache_pressure=200
 sysctl vm.compaction_proactiveness=100
-sysctl vm.min_free_kbytes=102400
 
 exit 0
