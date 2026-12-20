@@ -2,7 +2,7 @@
 
 > **Scope**: the production release process — branch model, repository publication, pkgrel versioning policy, promotion procedure, rollback.
 >
-> **Last updated**: 2026-12-15
+> **Last updated**: 2026-12-20
 >
 > **Companion**: [building.md](building.md) for the build rules (versioning, APKBUILD, checksums) and [packaging.md](packaging.md) for the packaging rules. The decision record is [ADR 0008](../architecture/decisions/0008-branch-strategy-and-release.md).
 
@@ -28,7 +28,8 @@
 
 - Publication is automated by `.github/workflows/build-all.yml`: the publish action (`.github/actions/publish/action.yml`) rsyncs the `.apk` files, then rebuilds and signs `APKINDEX.tar.gz` via Docker on `alefbet.net:222`.
 - **Push does not build packages**: a push to `main` or any branch only triggers the detect+prepare phase (no `.apk` built or published). Publication requires a manual `workflow_dispatch` run with the per-package `force-*` inputs selected by the maintainer (verified during the v2.0.0 release: push run built nothing; dispatch runs built and published the packages).
-- **No purge**: obsolete `.apk` files are never removed from a repository. The edge repository therefore **aggregates multiple branches**; the root repository serves only `main`.
+- **Root repository: append-only** — obsolete `.apk` files are never removed from it; it serves only `main` builds and keeps the superseded series as the rollback path.
+- **Edge repository: pruned at release time** — `promote_edge_to_main.sh` (skill `release-packages`) promotes the latest version of each package from edge to the root repository, then prunes edge to the latest version of each package. After a manual edge cleanup, `rebuild_apkindex.sh` (skill `rebuild-apkindex`) rebuilds and re-signs `APKINDEX.tar.gz` from the `.apk` files present.
 - ISO images are published the same way (`https://alefbet.net/github/safecor/iso`, edge: `.../edge/iso`).
 
 ## Versioning policy (pkgrel rules)

@@ -2,7 +2,7 @@
 
 > **Scope**: the packaging rules for a product based on Safecor — the official repository, the product packages, the local signed repository, and provisioning.
 >
-> **Last updated**: 2026-12-15
+> **Last updated**: 2026-12-20
 >
 > **Companion**: [building.md](building.md) for the Safecor-side build rules (versioning, APKBUILD, checksums).
 
@@ -44,7 +44,7 @@
 
 Verified during the `safecor-domu-base` version-inconsistency incident (December 2026, investigation `.opencode/investigations/pkg-version-consistency/`, report.md):
 
-- The **edge** repository (`https://alefbet.net/github/safecor/edge/x86_64`) receives builds from **multiple git branches** (observed: `version-2` and the feature branch `fix/domu-sshfs-event-heal` both published into it) **without purging the obsolete `.apk` files**. Its `APKINDEX` therefore lists several entries per package (e.g. `safecor-lib` ×5, `safecor-sys-usb` ×4, `safecor-domu-base` ×2 on 2026-12-11).
+- The **edge** repository (`https://alefbet.net/github/safecor/edge/x86_64`) receives builds from **multiple git branches** (observed: `version-2` and the feature branch `fix/domu-sshfs-event-heal` both published into it) **without purging the obsolete `.apk` files**. Its `APKINDEX` therefore lists several entries per package (e.g. `safecor-lib` ×5, `safecor-sys-usb` ×4, `safecor-domu-base` ×2 on 2026-12-11). *(Superseded since 2026-12-20: edge is now pruned to the latest version of each package at release time by `promote_edge_to_main.sh` — see [release.md](release.md).)*
 - The **root** repository (`https://alefbet.net/github/safecor/`) serves the `main` branch builds (the 1.4-rX series, noarch packages like `safecor-splash` 1.4-r0).
 - Consequence (`apk` behavior, verified): `apk` resolves the **highest pkgrel regardless of build date** — an old build from a branch with a bumped `pkgrel` wins over a newer build of the same version with a lower `pkgrel` (observed: `safecor-domu-base 2.0-r1` built 2026-12-07 from an unmerged feature branch won over `2.0-r0` built 2026-12-11 from `version-2`).
 - Known consequence: packages present in the root repository were never rebuilt/published in edge (`safecor-splash`, `safecor-tests`, `safecor-tests-gui` 1.4-r0 absent from edge).
