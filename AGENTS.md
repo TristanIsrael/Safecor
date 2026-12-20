@@ -138,6 +138,14 @@ The graphical design of Safecor (colors, font) is described in the page [Graphic
 - Never commit or push unless explicitly asked to do so
 - **Never push** before recalculating the checksums of the APKBUILD files if modified.
 
+## Memory management
+
+- At the end of each work session and when closing a product increment, consolidate the long-term memory in `docs/memory/`: keep verified, reusable knowledge, synthesized **without raw logs or exhaustive command output**.
+- Purge obsolete experiment and analysis artifacts (`.opencode/investigations/`) once their conclusions are captured in `docs/memory/` or in the authoritative documentation; update any doc that referenced a purged workspace.
+- Memory is **split per product**: this repository owns Safecor platform knowledge (Dom0/DomU, vchan, sys-usb, release policy). Products built on Safecor (e.g. Saphir) keep only product-specific memory in their own repository and defer platform knowledge here.
+- Never record unverified hypotheses as established facts: open questions go to `docs/memory/unresolved.md`.
+- `docs/memory/` is maintained through the Memory Manager subagent; see [`docs/memory/index.md`](docs/memory/index.md).
+
 ## Chat rules
 
 - Respond in the same language as the prompt's

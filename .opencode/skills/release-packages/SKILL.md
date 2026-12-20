@@ -117,6 +117,14 @@ updated, verification results. Remind the maintainer of the git-side steps
 they own: merge into `main` (`--ff-only`), tag `vX.Y.Z` (from `safecor-core`
 `pkgver`/`pkgrel`), and ISO archiving per release.md *Release procedure*.
 
+## Close the increment: memory consolidation
+
+After the repository promotion and documentation updates are done, run the
+end-of-session memory rule (see `AGENTS.md` *Memory management* and
+`docs/memory/index.md`): consolidate `docs/memory/` with the verified
+knowledge of the released increment (synthesized, no logs) and purge the
+obsolete investigation artifacts whose conclusions are now captured.
+
 ## Notes
 
 - `--arch=ARCH` targets another architecture directory (default `x86_64`).

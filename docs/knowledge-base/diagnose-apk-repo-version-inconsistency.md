@@ -1,6 +1,6 @@
 # Diagnosing version inconsistencies in an APK repository
 
-Reusable procedure, demonstrated useful on the `safecor-domu-base` duplicate-entry incident (December 2026, investigation `pkg-version-consistency`).
+Reusable procedure, demonstrated useful on the `safecor-domu-base` duplicate-entry incident (December 2026; the investigation workspace was purged after distillation into the project memory).
 
 ## Procedure
 

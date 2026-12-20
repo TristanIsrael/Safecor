@@ -42,7 +42,7 @@
 
 > The versioning policy governing these repositories (pkgrel rules, promotion, tags) is documented in [release.md](release.md).
 
-Verified during the `safecor-domu-base` version-inconsistency incident (December 2026, investigation `.opencode/investigations/pkg-version-consistency/`, report.md):
+Verified during the `safecor-domu-base` version-inconsistency incident (December 2026; the investigation workspace was purged after distillation into [memory/lessons-learned.md](../memory/lessons-learned.md)):
 
 - The **edge** repository (`https://alefbet.net/github/safecor/edge/x86_64`) receives builds from **multiple git branches** (observed: `version-2` and the feature branch `fix/domu-sshfs-event-heal` both published into it) **without purging the obsolete `.apk` files**. Its `APKINDEX` therefore lists several entries per package (e.g. `safecor-lib` ×5, `safecor-sys-usb` ×4, `safecor-domu-base` ×2 on 2026-12-11). *(Superseded since 2026-12-20: edge is now pruned to the latest version of each package at release time by `promote_edge_to_main.sh` — see [release.md](release.md).)*
 - The **root** repository (`https://alefbet.net/github/safecor/`) serves the `main` branch builds (the 1.4-rX series, noarch packages like `safecor-splash` 1.4-r0).
